@@ -254,3 +254,172 @@
                    (core/prompt-injection ctx "#=code #:a:challenge #>=test>a")))
             (is (nil? (core/prompt-injection ctx "#:a:challenge #>=test>nope"))
                 "a refused pipeline injects nothing, not the subagents")))))))
+
+;; --- Model tiers ---------------------------------------------------------------
+
+(defn- with-tiers
+  "Calls `f` with a context for `host` over fresh roots and a fresh home, whose
+  tiers.json holds `config` (a JSON string; nil: no file). The repo root gets
+  =code (tier strong), =test (tier cheap), challenge and diff."
+  [host config f]
+  (with-roots
+    (fn [ctx local repo]
+      (let [home (str (fs/create-temp-dir))
+            xdg (str (fs/path home ".config"))
+            tiers-file (str (fs/path xdg "ai-behaviors" "tiers.json"))
+            ctx (assoc ctx :host host :home home :xdg xdg :tiers-file tiers-file)]
+        (try
+          (write-behavior! repo "=code" {"prompt.md" "# #=code — Code\nShip." "tier" "strong\n"})
+          (write-behavior! repo "=test" {"prompt.md" "# #=test — Test\nBreak." "tier" " cheap "})
+          (write-behavior! repo "challenge" {"prompt.md" "# #challenge — Challenge\nAttack."})
+          (write-behavior! repo "diff" {"prompt.md" "# #diff — Diff\nDisagreements."})
+          (when config
+            (fs/create-dirs (fs/parent tiers-file))
+            (spit tiers-file config))
+          (f ctx local repo)
+          (finally (fs/delete-tree home)))))))
+
+(def ^:private tiers-json
+  "{\"tiers\":[\"strong\",\"cheap\"],\"default\":null,
+    \"hosts\":{\"claude-code\":{\"strong\":\"opus\",\"cheap\":\"haiku\"},
+               \"opencode\":{\"strong\":\"openrouter/~anthropic/claude-sonnet-latest\"}}}")
+
+(defn- spawn-lines
+  "The `- …` lines of the <spawn> section `prompt` injects, or nil."
+  [ctx prompt]
+  (some->> (:text (core/orchestration-context ctx prompt))
+           (re-find #"(?s)<spawn>\n.*?\n</spawn>")
+           str/split-lines
+           (filter #(str/starts-with? % "- "))
+           vec))
+
+(deftest model-ref-parse-test
+  (testing "@x is a list item, kept out of the tags"
+    (is (= {:name "a" :tags ["#Review" "#deep"] :models ["strong"]}
+           (first (:agents (core/parse-subagents "#:a:Review,@strong,deep"))))))
+  (testing "provider ids fit; a full stop after the token stays out"
+    (is (= ["openrouter/~anthropic/claude-opus-latest"]
+           (:models (first (:agents (core/parse-subagents "#:a:Review,@openrouter/~anthropic/claude-opus-latest")))))
+        "slash and tilde")
+    (is (= ["opus"] (:models (first (:agents (core/parse-subagents "use #:a:Review,@opus."))))))
+    (is (= ["#deep"] (:tags (first (:agents (core/parse-subagents "use #:a:deep.")))))
+        "a plain tag list still ends before a full stop"))
+  (testing "pipeline stages and groups carry @x too"
+    (let [p (core/parse-pipeline "#:r1:challenge,@cheap #::r1+r2:diff,@x #>Test,@strong>r1+r2>Code")]
+      (is (= {:label "Test,@strong" :kind :tags :tags ["#Test"] :models ["strong"]} (first (:stages p))))
+      (is (= ["cheap"] (:models (first (:agents (second (:stages p)))))))
+      (is (= ["#diff"] (:merge-tags (second (:stages p)))))
+      (is (= ["x"] (:merge-models (second (:stages p)))))))
+  (testing "a combinator of only @x merges by #all"
+    (is (= {:agents ["a" "b"] :tags ["#all"] :models ["x"]}
+           (:combine (core/parse-subagents "#:a:deep #::a+b:@x"))))))
+
+(deftest tiers-config-test
+  (testing "a default that isn't a tier, and blank or non-string models, are dropped"
+    (with-tiers "claude-code" "{\"tiers\":[\"strong\"],\"default\":\"nope\",\"hosts\":{\"eca\":{\"strong\":\" \",\"x\":1},\"claude-code\":{\"strong\":\"opus\"}}}"
+      (fn [ctx _ _]
+        (is (= {:tiers ["strong"] :default nil :hosts {"eca" {} "claude-code" {"strong" "opus"}}}
+               (core/tiers-config ctx))))))
+  (testing "malformed: nil tiers, a :problem"
+    (doseq [bad ["not json" "[]" "{\"tiers\":[]}" "{\"tiers\":[1]}" "{\"tiers\":[\"a\"],\"default\":2}" "{\"tiers\":[\"a\"],\"hosts\":[]}"]]
+      (with-tiers "claude-code" bad
+        (fn [ctx _ _]
+          (is (str/includes? (:problem (core/tiers-config ctx)) "not a valid tiers config") bad)))))
+  (testing "missing: nil"
+    (with-tiers "claude-code" nil (fn [ctx _ _] (is (nil? (core/tiers-config ctx)))))))
+
+(deftest resolve-spawn-test
+  (with-tiers "claude-code" tiers-json
+    (fn [ctx local _]
+      (testing "precedence: @x, then the strongest tier file, then default, then nothing"
+        (is (= ["- a: subagent type aib-cheap; report: a → cheap → haiku (from @cheap)"
+                "- b: subagent type aib-strong; report: b → strong → opus (from #=code)"
+                "- c: general full-tool subagent, no model override; report: c → inherited (no tier)"]
+               (spawn-lines ctx "#:a:=code,@cheap #:b:=test,=code #:c:challenge"))
+            "strong beats cheap whatever the order; @cheap beats both"))
+      (testing "an exact model: Claude Code aliases only"
+        (is (= ["- a: general full-tool subagent with model fable; report: a → fable (from @fable)"
+                "- b: general full-tool subagent, no model override; report: b → inherited (@claude-opus-5-5 is not a tier, and claude-code takes only sonnet, opus, haiku, fable)"]
+               (spawn-lines ctx "#:a:challenge,@fable #:b:challenge,@claude-opus-5-5"))))
+      (testing "a tier name wins over an alias of the same name"
+        (with-tiers "claude-code" "{\"tiers\":[\"opus\"],\"hosts\":{\"claude-code\":{\"opus\":\"sonnet\"}}}"
+          (fn [ctx2 _ _]
+            (is (= ["- a: subagent type aib-opus; report: a → opus → sonnet (from @opus)"]
+                   (spawn-lines ctx2 "#:a:challenge,@opus"))))))
+      (testing "a user override's tier file beats the repo's"
+        (write-behavior! local "=code" {"prompt.md" "# #=code — Code\nMine." "tier" "cheap"})
+        (is (= ["- a: subagent type aib-cheap; report: a → cheap → haiku (from #=code)"]
+               (spawn-lines (assoc ctx :cache (atom {})) "#:a:=code"))))))
+  (testing "default applies when nothing else does; unmapped tiers inherit"
+    (with-tiers "opencode" "{\"tiers\":[\"strong\",\"cheap\"],\"default\":\"cheap\",\"hosts\":{\"opencode\":{\"strong\":\"x/y\"}}}"
+      (fn [ctx _ _]
+        (is (= ["- a: general full-tool subagent, no model override; report: a → inherited (tier cheap from default is not mapped for opencode)"
+                "- b: subagent type aib-strong; report: b → strong → x/y (from #=code)"
+                "- c: general full-tool subagent, no model override; report: c → inherited (@opus is not a tier, and opencode can't set a model per spawn)"]
+               (spawn-lines ctx "#:a:challenge #:b:=code #:c:challenge,@opus"))))))
+  (testing "no tiers.json: tier files and default do nothing, so no <spawn> at all"
+    (with-tiers "claude-code" nil
+      (fn [ctx _ _]
+        (is (nil? (spawn-lines ctx "#:a:=code #:b:=test")))
+        (is (not (str/includes? (:text (core/orchestration-context ctx "#>=test>=code")) "<spawn>")))
+        (testing "but an @x still resolves"
+          (is (= ["- a: general full-tool subagent with model opus; report: a → opus (from @opus)"]
+                 (spawn-lines ctx "#:a:=code,@opus")))))))
+  (testing "warnings: a second @x, @x on a merge, a tier not in tiers.json, a bad tiers.json"
+    (with-tiers "claude-code" tiers-json
+      (fn [ctx _ repo]
+        (write-behavior! repo "odd" {"prompt.md" "# #odd — Odd\nOdd." "tier" "huge"})
+        (is (= ["a: @opus ignored; one @ per agent"
+                "#odd: tier \"huge\" is not in tiers.json"
+                "combine: @x ignored; the merge runs in the main agent"]
+               (:warnings (core/orchestration-context ctx "#:a:odd,@cheap,@opus #::a:diff,@x"))))
+        (is (= ["stage2:combine: @z ignored; the merge runs in the main agent"]
+               (:warnings (core/orchestration-context ctx "#:r1:challenge #:r2:diff #::r1+r2:diff,@z #>=test>r1+r2"))))))
+    (with-tiers "claude-code" "nope"
+      (fn [ctx _ _]
+        (is (str/includes? (first (:warnings (core/orchestration-context ctx "#:a:challenge,@opus")))
+                           "not a valid tiers config"))
+        (is (= ["- a: general full-tool subagent with model opus; report: a → opus (from @opus)"]
+               (spawn-lines ctx "#:a:=code,@opus"))
+            "a bad tiers.json is no tiers.json"))))
+  (testing "a stage of only @x has no known behavior"
+    (with-tiers "claude-code" tiers-json
+      (fn [ctx _ _]
+        (is (= "stage 1 has no known behavior"
+               (:problem (core/orchestration-context ctx "#>@strong>=code")))))))
+  (testing "no host: a tier or @x throws; nothing tiered doesn't"
+    (with-tiers nil tiers-json
+      (fn [ctx _ _]
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"need a host"
+                              (core/orchestration-context ctx "#:a:=code")))
+        (is (some? (core/orchestration-context ctx "#:a:challenge")))))))
+
+(deftest spawn-section-test
+  (with-tiers "claude-code" tiers-json
+    (fn [ctx _ _]
+      (let [agents-dir (fs/path (:home ctx) ".claude" "agents")
+            text #(:text (core/orchestration-context (assoc ctx :cache (atom {})) %))]
+        (testing "placed after the instructions, before the agents; outside every <agent>"
+          (let [t (text "#:a:=code #:b:challenge")]
+            (is (< (str/index-of t core/subagents-instruction-last)
+                   (str/index-of t "<spawn>")
+                   (str/index-of t "<agent name=\"a\">")))
+            (is (str/includes? t (str "<spawn>\n" (str/join "\n" core/spawn-instruction) "\n- a:")))))
+        (testing "a pipeline's section follows its ownership line"
+          (let [t (text "#>=test>=code")]
+            (is (str/includes? t (str core/pipeline-ownership-instruction "\n<spawn>\n")))
+            (is (str/includes? t "- stage 1: subagent type aib-cheap"))
+            (is (str/includes? t "- stage 2: subagent type aib-strong"))))
+        (testing "group members are named with their stage"
+          (is (str/includes? (text "#:r1:=code #:r2:challenge #>=test>r1+r2")
+                             "- r1 (stage 2): subagent type aib-strong")))
+        (testing "stale: missing, or older than tiers.json; fresh after a sync"
+          (is (str/includes? (text "#:a:=code #:b:=test")
+                             "Tier agents missing or older than tiers.json on claude-code: aib-strong aib-cheap. Tell the user to run ./tiers-sync in the ai-behaviors repo."))
+          (fs/create-dirs agents-dir)
+          (doseq [t ["strong" "cheap"]]
+            (spit (fs/file agents-dir (str "aib-" t ".md")) "x")
+            (fs/set-last-modified-time (fs/path agents-dir (str "aib-" t ".md"))
+                                       (java.nio.file.attribute.FileTime/fromMillis
+                                        (+ 1000 (.toMillis (fs/last-modified-time (:tiers-file ctx)))))))
+          (is (not (str/includes? (text "#:a:=code #:b:=test") "Tier agents missing"))))))))

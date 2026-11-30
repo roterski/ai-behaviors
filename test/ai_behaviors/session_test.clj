@@ -285,3 +285,42 @@
           (doseq [[k sample] marker-samples]
             (testing (name k)
               (is (= (session/strip-injections sample) (get js k))))))))))
+
+;; --- Model tiers ---------------------------------------------------------------
+
+(deftest parse-args-test
+  (is (= {:state-dir "s"} (session/parse-args ["s"])))
+  (is (= {:state-dir "s" :host "opencode"} (session/parse-args ["s" "--host" "opencode"])))
+  (doseq [bad [[] [""] ["s" "--host"] ["s" "--host" ""] ["s" "--hots" "x"] ["s" "--host" "a" "b"]]]
+    (is (:error (session/parse-args bad)) (pr-str bad))))
+
+(defn- run-main-args
+  "Exit code, stdout and stderr of `-main` with `args`, fed `request`, in `home`."
+  [home args request]
+  (select-keys (apply p/shell {:in (json/generate-string request)
+                               :out :string :err :string :continue true
+                               :extra-env {"HOME" (str home)
+                                           "XDG_CONFIG_HOME" (str (fs/path home ".config"))}}
+                      "bb" "-cp" (str (fs/path repo-dir "src")) "-m" "ai-behaviors.session" args)
+               [:exit :out :err]))
+
+(deftest host-test
+  (let [home (fs/create-temp-dir)
+        state-dir (str (fs/path home "state"))
+        tiers (fs/path home ".config" "ai-behaviors" "tiers.json")
+        req (fn [prompt] {:prompt prompt :session_id "h1" :cwd repo-dir})]
+    (try
+      (fs/create-dirs (fs/parent tiers))
+      (spit (fs/file tiers) "{\"tiers\":[\"strong\"],\"hosts\":{\"opencode\":{\"strong\":\"x/y\"}}}")
+      (testing "--host opencode renders opencode's targets"
+        (let [{:keys [exit out]} (run-main-args home [state-dir "--host" "opencode"] (req "#:a:Code #:b:deep,@opus"))]
+          (is (zero? exit))
+          (is (str/includes? out "- a: subagent type aib-strong; report: a → strong → x/y (from #=code)"))
+          (is (str/includes? out "(@opus is not a tier, and opencode can't set a model per spawn)"))))
+      (testing "no --host: a tiered prompt is refused, an untiered one isn't"
+        (is (= {:exit 1 :out "" :err "model tiers need a host: pass --host\n"}
+               (run-main-args home [state-dir] (req "#:a:Code"))))
+        (is (zero? (:exit (run-main-args home [state-dir] (req "#:a:challenge"))))))
+      (testing "a bad --host is a usage error"
+        (is (= 1 (:exit (run-main-args home [state-dir "--host"] (req "#Frame"))))))
+      (finally (fs/delete-tree home)))))

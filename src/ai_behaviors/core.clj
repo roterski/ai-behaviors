@@ -10,6 +10,7 @@
     (println (core/injection-context ctx (core/expand-tags ctx [\"#Code\"])))"
   (:require [babashka.fs :as fs]
             [babashka.process :as process]
+            [cheshire.core :as json]
             [clojure.string :as str]))
 
 (def max-depth
@@ -72,6 +73,8 @@
      :cwd              directory to resolve project-local behaviors from (optional)
      :home             $HOME override
      :xdg-config-home  $XDG_CONFIG_HOME override
+     :host             the harness this context renders for: \"claude-code\",
+                       \"eca\" or \"opencode\" (optional; model tiers need it)
 
   Behavior directories are searched project-local, then user-local, then repo.
 
@@ -79,13 +82,16 @@
   reads — so build it once and reuse it. The flip side: a context does not see
   edits made to a behaviors/ directory after it was built. Rebuild it to pick
   them up."
-  [{:keys [repo-dir cwd home xdg-config-home]}]
+  [{:keys [repo-dir cwd home xdg-config-home host]}]
   (let [home (or home (System/getenv "HOME"))
         xdg (or xdg-config-home (System/getenv "XDG_CONFIG_HOME") (str home "/.config"))
         project-root (git-toplevel cwd)]
     {:repo-dir (str repo-dir)
      :cwd cwd
      :home home
+     :xdg xdg
+     :host host
+     :tiers-file (str (fs/path xdg "ai-behaviors" "tiers.json"))
      :roots (vec (concat (when project-root [(str (fs/path project-root ".ai-behaviors"))])
                          [(str (fs/path xdg "ai-behaviors" "behaviors"))
                           (str (fs/path repo-dir "behaviors"))]))
@@ -169,16 +175,36 @@
 ;; B's outputs under TAGS. TAGS is a comma list of tag names without `#`.
 ;; Both are one-shot: they never enter `parse-hashtags`, so never session state.
 
+(def ^:private tag-list-re
+  "A comma list of tag names and `@x` model references. `x` may hold `.`, `~`
+  and `/` (provider ids such as `openrouter/~anthropic/claude-opus-latest`) but
+  must end in a word character, so a sentence's full stop after `@opus` stays
+  out of it."
+  "(?:,|@[a-zA-Z0-9_~/.-]*[a-zA-Z0-9_]|[=a-zA-Z0-9_-])+")
+
 (def agent-token-pattern
-  #"(?m)(?:^|\s)#:([a-zA-Z0-9_-]+):([=a-zA-Z0-9_,-]+)")
+  (re-pattern (str "(?m)(?:^|\\s)#:([a-zA-Z0-9_-]+):(" tag-list-re ")")))
 
 (def combinator-token-pattern
-  #"(?m)(?:^|\s)(#::([a-zA-Z0-9_-]+(?:\+[a-zA-Z0-9_-]+)*):([=a-zA-Z0-9_,-]+))")
+  (re-pattern (str "(?m)(?:^|\\s)(#::([a-zA-Z0-9_-]+(?:\\+[a-zA-Z0-9_-]+)*):(" tag-list-re "))")))
 
 (defn- comma-tags
-  "challenge,,deep -> [#challenge #deep]"
+  "challenge,,deep,@opus -> [#challenge #deep #@opus]"
   [s]
   (vec (for [t (str/split s #",") :when (not (str/blank? t))] (str "#" t))))
+
+(defn- model-ref?
+  "#@opus: a model reference that `comma-tags` returned, not a behavior."
+  [tag]
+  (str/starts-with? tag "#@"))
+
+(defn- split-model-refs
+  "[#Review #@strong #deep] -> {:tags [#Review #deep] :models [\"strong\"]}.
+  Duplicates go; order stays. No `@x`, no :models key."
+  [tags]
+  (let [models (vec (distinct (map #(subs % 2) (filter model-ref? tags))))]
+    (cond-> {:tags (vec (distinct (remove model-ref? tags)))}
+      (seq models) (assoc :models models))))
 
 (defn- agent-token-tags
   "Agent tokens (`agent-token-pattern` matches) -> {name [#tag ...]}, repeated
@@ -196,6 +222,9 @@
      :combine {:agents [\"a\" \"b\"] :tags [\"#diff\"]}
      :ignored [\"#::c:all\" ...]                         ; combinators over another set
      :ungrouped [\"d\" ...]}                             ; tagged, outside the group
+
+  Each agent and the combine group also carry `:models`, the `@x` references
+  in their tag lists (only an agent's first one counts; a combinator's none).
 
   Agents come in order of their first `#:` token, then agents named only by the
   combinator, which get no tags. Repeated tokens for one agent accumulate. One
@@ -226,9 +255,11 @@
         grouped? (if combine (set (:agents combine)) (constantly true))
         names (filter grouped? all-names)]
     (when (seq all-names)
-      {:agents (vec (for [n names] {:name n :tags (vec (distinct (get agent-tags n [])))}))
+      {:agents (vec (for [n names] (assoc (split-model-refs (get agent-tags n [])) :name n)))
        :combine (if combine
-                  (update combine :tags (comp vec distinct))
+                  (let [{:keys [tags models]} (split-model-refs (:tags combine))]
+                    (cond-> (assoc combine :tags (if (seq tags) tags ["#all"]))
+                      models (assoc :models models)))
                   {:agents (vec names) :tags ["#all"]})
        :ignored ignored
        :ungrouped (vec (remove grouped? all-names))})))
@@ -240,7 +271,7 @@
 ;; in the prompt, `#:` and `#::` tokens only define its stages.
 
 (def pipeline-token-pattern
-  #"(?m)(?:^|\s)(#>([=a-zA-Z0-9_,+>-]+)(\*(\d*))?)")
+  #"(?m)(?:^|\s)(#>((?:,|\+|>|@[a-zA-Z0-9_~/.-]*[a-zA-Z0-9_]|[=a-zA-Z0-9_-])+)(\*(\d*))?)")
 
 (def default-pipeline-cap
   "Checker runs (or rounds, with no checker) that `*` alone allows."
@@ -281,7 +312,7 @@
             agent-names (distinct (map second agent-tokens))
             combinators (for [[_ tok names tags] (re-seq combinator-token-pattern prompt)]
                           {:token tok :key (set (group-key names)) :tags (comma-tags tags)})
-            agent-of (fn [name] {:name name :tags (vec (distinct (get agent-tags name [])))})
+            agent-of (fn [name] (assoc (split-model-refs (get agent-tags name [])) :name name))
             stages (vec (for [spec (str/split stage-specs #">")
                               :when (not (str/blank? spec))]
                           (cond
@@ -290,15 +321,17 @@
                                   merge-tags (into [] (comp (filter #(= (set names) (:key %)))
                                                             (mapcat :tags))
                                                    combinators)]
-                              {:label spec :kind :group
-                               :agents (mapv agent-of names)
-                               :merge-tags (if (seq merge-tags) (vec (distinct merge-tags)) ["#all"])})
+                              (let [{:keys [tags models]} (split-model-refs merge-tags)]
+                                (cond-> {:label spec :kind :group
+                                         :agents (mapv agent-of names)
+                                         :merge-tags (if (seq tags) tags ["#all"])}
+                                  models (assoc :merge-models models))))
 
                             (contains? agent-tags spec)
                             (assoc (agent-of spec) :label spec :kind :agent)
 
                             :else
-                            {:label spec :kind :tags :tags (vec (distinct (comma-tags spec)))})))
+                            (assoc (split-model-refs (comma-tags spec)) :label spec :kind :tags))))
             staged-names (set (for [{:keys [kind name agents]} stages
                                     n (case kind :agent [name] :group (map :name agents) [])]
                                 n))
@@ -543,6 +576,10 @@
    "A subagent gets only its own agent's text."
    "The blocks inside <agent> and <combine> are not yours: they don't replace your own operating mode, modifiers or framework."])
 
+(def subagents-instruction-last
+  "The last line of `subagents-instruction`: the <spawn> section follows it."
+  (last subagents-instruction))
+
 (def combine-instruction
   ["After every agent above has returned, merge their outputs into your reply."
    "The text below applies to that merge only; your own mode and modifiers govern the rest of the reply."])
@@ -552,17 +589,171 @@
   [open close lines]
   (str/join "\n" (concat [open] (remove str/blank? lines) [close])))
 
+;; --- Model tiers ------------------------------------------------------------
+;; A subagent's model comes from, in order: its `@x` (a tier name from
+;; tiers.json, else an exact model), the strongest `tier` file among its tags,
+;; tiers.json's "default", or nothing (the host's own choice). A tier reaches
+;; the host as a generated agent, `aib-<tier>`, written by ./tiers-sync with
+;; the host's model for it. The hooks in hooks/tiers.sh mirror this section.
+
+(def claude-code-aliases
+  "The only models Claude Code's spawn call takes."
+  ["sonnet" "opus" "haiku" "fable"])
+
+(def spawn-instruction
+  ["Spawn each one below as listed: a subagent type is one of your agent types; a model goes in your spawn call's model parameter. Never use a read-only agent type for these."
+   "After spawning, write each one's report line: the text after \"report:\"."])
+
+(defn- valid-tiers-config?
+  "Same test as `tiers_load` in hooks/tiers.sh."
+  [m]
+  (and (map? m)
+       (let [{:strs [tiers default hosts]} m]
+         (and (vector? tiers) (seq tiers) (every? string? tiers)
+              (or (nil? default) (string? default))
+              (or (nil? hosts) (map? hosts))))))
+
+(defn tiers-config
+  "tiers.json as {:tiers [name ...] :default name-or-nil :hosts {host {tier model}}},
+  or nil when the file is missing. An unreadable or malformed file is nil too,
+  with :problem set: {:problem \"…\"}. A default that isn't a tier is dropped,
+  and so is a host mapping whose model isn't a non-empty string."
+  [{:keys [tiers-file] :as ctx}]
+  (cached ctx [::tiers]
+          #(when (and tiers-file (fs/regular-file? tiers-file))
+             (let [m (try (json/parse-string (slurp (fs/file tiers-file)))
+                          (catch Exception _ ::unparseable))]
+               (if-not (valid-tiers-config? m)
+                 {:problem (str "ignored " tiers-file ": not a valid tiers config")}
+                 (let [{:strs [tiers default hosts]} m]
+                   {:tiers tiers
+                    :default (when (some #{default} tiers) default)
+                    :hosts (into {} (for [[host mapping] hosts :when (map? mapping)]
+                                      [host (into {} (for [[tier model] mapping
+                                                           :when (and (string? model) (not (str/blank? model)))]
+                                                       [tier model]))]))}))))))
+
+(defn- agent-dir
+  "Where ./tiers-sync writes `host`'s tier agents."
+  [{:keys [home xdg]} host]
+  (case host
+    "claude-code" (str (fs/path home ".claude" "agents"))
+    "eca" (str (fs/path home ".config" "eca" "agents"))
+    "opencode" (str (fs/path xdg "opencode" "agents"))
+    nil))
+
+(defn- behavior-tier
+  "The tier `tag`'s `tier` file names, trimmed, or nil."
+  [ctx tag]
+  (some-> (behavior-file ctx (tag-name tag) "tier") str/trim not-empty))
+
+(defn resolve-spawn
+  "How the unit called `unit` is spawned on the context's host.
+  `typed` are the tags written for it, `leaves` their expansion, `models` its
+  `@x` references (the first counts). Returns
+    {:line \"- a: …; report: …\"   ; its line in <spawn>
+     :tiered? bool                  ; did a tier or an @x apply
+     :stale \"aib-strong\"           ; tier agent missing or older than tiers.json
+     :warnings [\"…\"]}
+  Throws when a tier or @x applies and the context has no :host."
+  [{:keys [host tiers-file] :as ctx} unit typed leaves models]
+  (let [config (tiers-config ctx)
+        tiers (when-not (:problem config) (:tiers config))
+        ;; strength: index in "tiers", 0 strongest; a repeated name keeps its first
+        tier-index (into {} (reverse (map-indexed (fn [i t] [t i]) tiers)))
+        model-ref (first models)
+        extra (when (next models) [(str unit ": @" (str/join ", @" (rest models)) " ignored; one @ per agent")])
+        declared (when tiers
+                   (for [tag (distinct (concat typed leaves))
+                         :let [t (behavior-tier ctx tag)]
+                         :when t]
+                     [tag t]))
+        unknown (for [[tag t] declared :when (not (contains? tier-index t))]
+                  (str tag ": tier \"" t "\" is not in tiers.json"))
+        best (first (sort-by (comp tier-index second)
+                             (filter (comp tier-index second) declared)))
+        [tier source] (cond
+                        (and model-ref (contains? tier-index model-ref)) [model-ref (str "@" model-ref)]
+                        model-ref nil
+                        best [(second best) (first best)]
+                        (:default config) [(:default config) "default"])
+        tiered? (boolean (or model-ref tier))
+        _ (when (and tiered? (nil? host))
+            (throw (ex-info "model tiers need a host: pass --host" {:unit unit})))
+        model (when tier (get-in config [:hosts host tier]))
+        inherit (fn [reason]
+                  (str "- " unit ": general full-tool subagent, no model override; report: "
+                       unit " → inherited (" reason ")"))
+        line (cond
+               model
+               (str "- " unit ": subagent type aib-" tier "; report: "
+                    unit " → " tier " → " model " (from " source ")")
+
+               tier
+               (inherit (str "tier " tier " from " source " is not mapped for " host))
+
+               (and model-ref (= host "claude-code") (some #{model-ref} claude-code-aliases))
+               (str "- " unit ": general full-tool subagent with model " model-ref "; report: "
+                    unit " → " model-ref " (from @" model-ref ")")
+
+               (and model-ref (= host "claude-code"))
+               (inherit (str "@" model-ref " is not a tier, and claude-code takes only "
+                             (str/join ", " claude-code-aliases)))
+
+               model-ref
+               (inherit (str "@" model-ref " is not a tier, and " host " can't set a model per spawn"))
+
+               :else
+               (inherit "no tier"))
+        agent-file (when model (fs/path (agent-dir ctx host) (str "aib-" tier ".md")))
+        stale? (and agent-file
+                    (or (not (fs/regular-file? agent-file))
+                        (neg? (compare (fs/last-modified-time agent-file)
+                                       (fs/last-modified-time tiers-file)))))]
+    {:line line
+     :tiered? tiered?
+     :stale (when stale? (str "aib-" tier))
+     :warnings (vec (concat extra unknown))}))
+
+(defn- spawn-section
+  "The <spawn> section for `resolved` units (from `resolve-spawn`), or nil when
+  no tier or @x applies to any of them: then the block reads as it did before
+  model tiers existed."
+  [{:keys [host]} resolved]
+  (when (some :tiered? resolved)
+    (let [stale (distinct (keep :stale resolved))]
+      (tagged-section "<spawn>" "</spawn>"
+                      (concat spawn-instruction
+                              (map :line resolved)
+                              (when (seq stale)
+                                [(str "Tier agents missing or older than tiers.json on " host ": "
+                                      (str/join " " stale)
+                                      ". Tell the user to run ./tiers-sync in the ai-behaviors repo.")]))))))
+
+(defn- warned
+  "`result` without an empty :warnings."
+  [result]
+  (cond-> result (empty? (:warnings result)) (dissoc :warnings)))
+
+(defn- tiers-warnings
+  "Warnings about tiers.json itself, for any block that resolved a spawn."
+  [ctx]
+  (some-> (:problem (tiers-config ctx)) vector))
+
 (defn subagents-context
   "The <subagents> block for `subagents` (from `parse-subagents`), or nil.
 
   Each agent's text is the injection its own tags would get as a main agent,
   framework included; the combine step gets the behavior blocks only, since
   the framework's \"apply to all responses\" would contradict its scope.
-  Returns {:text … :missing [\"a:#nope\" …]}."
+  Returns {:text … :missing [\"a:#nope\" …] :warnings […]}."
   [ctx {:keys [agents combine] :as subagents}]
   (when subagents
     (let [expanded (for [{:keys [name tags]} agents]
                      [name (expand-tags ctx tags)])
+          resolved (mapv (fn [{:keys [name tags models]} [_ exp]]
+                           (resolve-spawn ctx name tags (:leaves exp) models))
+                         agents expanded)
           combine-exp (expand-tags ctx (:tags combine))
           missing (concat (for [[name exp] expanded, tag (:missing exp)] (str name ":" tag))
                           (for [tag (:missing combine-exp)] (str "combine:" tag)))
@@ -573,9 +764,17 @@
                            (str "<combine agents=\"" (str/join " " (:agents combine)) "\">")
                            "</combine>"
                            (concat combine-instruction [(behavior-blocks ctx combine-exp)]))]
-      {:text (tagged-section "<subagents>" "</subagents>"
-                             (concat subagents-instruction agent-sections [combine-section]))
-       :missing (vec missing)})))
+      (warned
+       {:text (tagged-section "<subagents>" "</subagents>"
+                             (concat subagents-instruction
+                                     [(spawn-section ctx resolved)]
+                                     agent-sections [combine-section]))
+       :missing (vec missing)
+       :warnings (vec (concat (when (some :tiered? resolved) (tiers-warnings ctx))
+                              (mapcat :warnings resolved)
+                              (when (seq (:models combine))
+                                [(str "combine: @" (str/join ", @" (:models combine))
+                                      " ignored; the merge runs in the main agent")])))}))))
 
 (def pipeline-instruction
   ["For this prompt only: run the stages below in order, each as a fresh subagent, one at a time: start a stage only after the previous one has returned. A later prompt runs a pipeline only through its own #> token."
@@ -665,6 +864,16 @@
           checker (first (for [{:keys [n label units]} expanded
                                :when (some (fn [[_ exp]] (some #{checker-tag} (:leaves exp))) units)]
                            [n label]))
+          ;; one spawn per single stage, one per group member
+          spawn-units (fn []
+                        (vec (for [{:keys [n kind units tags models agents]} expanded
+                                   [[name exp] {member-tags :tags member-models :models}]
+                                   (if (= kind :group)
+                                     (map vector units agents)
+                                     [[(first units) {:tags tags :models models}]])]
+                               (resolve-spawn ctx (if (= kind :group) (str name " (stage " n ")") (str "stage " n))
+                                              member-tags (:leaves exp) member-models))))
+          resolved (when-not problem (spawn-units))
           stage-section (fn [{:keys [n label kind units merge-exp agents]}]
                           (tagged-section
                            (str "<stage n=\"" n "\" name=\"" label "\">") "</stage>"
@@ -677,16 +886,23 @@
                                        "</combine>"
                                        [pipeline-combine-instruction (behavior-blocks ctx merge-exp)])])
                              [(injection-context ctx (second (first units)))])))]
-      {:text (when-not problem
+      (warned
+       {:text (when-not problem
                (tagged-section "<pipeline>" "</pipeline>"
                                (concat pipeline-instruction
                                        (when (some #(= :group (:kind %)) stages) [pipeline-group-instruction])
                                        [(pipeline-loop-line cap checker)
                                         (pipeline-decision-line checker)
-                                        pipeline-ownership-instruction]
+                                        pipeline-ownership-instruction
+                                        (spawn-section ctx resolved)]
                                        (map stage-section expanded))))
        :missing missing
-       :problem problem})))
+       :problem problem
+       :warnings (vec (concat (when (some :tiered? resolved) (tiers-warnings ctx))
+                              (mapcat :warnings resolved)
+                              (for [{:keys [n merge-models]} expanded :when (seq merge-models)]
+                                (str "stage" n ":combine: @" (str/join ", @" merge-models)
+                                     " ignored; the merge runs in the main agent"))))}))))
 
 (defn orchestration-context
   "The one-shot block `prompt`'s tokens ask for, tagged with its kind, or nil:

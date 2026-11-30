@@ -53,6 +53,11 @@ resolve_dir() {
   fi
 }
 
+# Model tiers: tiers.json, `tier` files, @x (see tiers.sh)
+TIERS_HOST="eca"
+# shellcheck source=tiers.sh
+source "$REPO_DIR/hooks/tiers.sh"
+
 # Expand hashtags, resolving composites recursively
 # On second operating mode (#=*), resets EXPAND_LEAF_TAGS and _CUSTOM_DIR (last mode wins)
 EXPAND_LEAF_TAGS=""
@@ -300,7 +305,7 @@ parse_agent_tokens() {
   local tokens tok body name t
   AGENT_NAMES=""
   AGENT_PAIRS=""
-  tokens=$(grep -oE '(^|[[:space:]])#:[a-zA-Z0-9_-]+:[=a-zA-Z0-9_,-]+' <<< "$PROMPT" | sed 's/^[[:space:]]//') || true
+  tokens=$(grep -oE '(^|[[:space:]])#:[a-zA-Z0-9_-]+:(,|@[a-zA-Z0-9_~/.-]*[a-zA-Z0-9_]|[=a-zA-Z0-9_-])+' <<< "$PROMPT" | sed 's/^[[:space:]]//') || true
   while IFS= read -r tok; do
     [ -z "$tok" ] && continue
     body="${tok#\#:}"
@@ -318,8 +323,8 @@ parse_agent_tokens() {
 # (" a:#nope combine:#x").
 build_subagents() {
   local combine_tokens tok body name tags names key t
-  local combine_agents="" combine_key="" combine_tags="" all_names block
-  combine_tokens=$(grep -oE '(^|[[:space:]])#::[a-zA-Z0-9_-]+(\+[a-zA-Z0-9_-]+)*:[=a-zA-Z0-9_,-]+' <<< "$PROMPT" | sed 's/^[[:space:]]//') || true
+  local combine_agents="" combine_key="" combine_tags="" all_names block agent_sections spawn
+  combine_tokens=$(grep -oE '(^|[[:space:]])#::[a-zA-Z0-9_-]+(\+[a-zA-Z0-9_-]+)*:(,|@[a-zA-Z0-9_~/.-]*[a-zA-Z0-9_]|[=a-zA-Z0-9_-])+' <<< "$PROMPT" | sed 's/^[[:space:]]//') || true
   parse_agent_tokens
   if [ -z "$AGENT_NAMES$combine_tokens" ]; then
     return 0
@@ -358,17 +363,29 @@ build_subagents() {
   _SUB_DIR=$(mktemp -d)
   trap 'rm -rf "$_SUB_DIR"' EXIT
   block="<subagents>"$'\n'"$SUBAGENTS_INSTRUCTION"
+  agent_sections=""
+  tiers_begin
   while IFS= read -r name; do
-    tags=$(awk -v n="$name" '$1 == n { print $2 }' <<< "$AGENT_PAIRS" | awk '!seen[$0]++' | tr '\n' ' ')
+    split_model_refs "$(awk -v n="$name" '$1 == n { print $2 }' <<< "$AGENT_PAIRS" | tr '\n' ' ')"
+    tags="$SPLIT_TAGS"
     expand_alone "$tags"
     for t in $EXPAND_MISSING; do ORCHESTRATION_MISSING+=" $name:$t"; done
-    block+=$'\n'"<agent name=\"$name\">"
+    resolve_spawn "$name" "$tags" "$EXPAND_LEAF_TAGS" "$SPLIT_MODELS"
+    agent_sections+=$'\n'"<agent name=\"$name\">"
     if [ -n "$BLOCKS_TEXT" ]; then
-      block+=$'\n'"$BLOCKS_TEXT"$'\n'"$FRAMEWORK"
+      agent_sections+=$'\n'"$BLOCKS_TEXT"$'\n'"$FRAMEWORK"
     fi
-    block+=$'\n'"</agent>"
+    agent_sections+=$'\n'"</agent>"
   done <<< "$all_names"
-  expand_alone "$(grep '.' <<< "$combine_tags" | awk '!seen[$0]++' | tr '\n' ' ')"
+  spawn=$(spawn_section)
+  [ -n "$spawn" ] && block+=$'\n'"$spawn"
+  block+="$agent_sections"
+  split_model_refs "$(tr '\n' ' ' <<< "$combine_tags")"
+  if [ -n "$SPLIT_MODELS" ]; then
+    echo "combine: @$(sed 's/ *$//; s/ /, @/g' <<< "$SPLIT_MODELS") ignored; the merge runs in the main agent" >&2
+  fi
+  [ -n "$SPLIT_TAGS" ] || SPLIT_TAGS="#all"
+  expand_alone "$SPLIT_TAGS"
   for t in $EXPAND_MISSING; do ORCHESTRATION_MISSING+=" combine:$t"; done
   block+=$'\n'"<combine agents=\"$(tr '\n' ' ' <<< "$combine_agents" | sed 's/ *$//')\">"$'\n'"$COMBINE_INSTRUCTION"
   if [ -n "$BLOCKS_TEXT" ]; then
@@ -411,8 +428,9 @@ build_pipeline() {
   local tokens token body specs digits cap="" spec n=0 name names key tags t tok
   local combine_tokens combinators=""
   local used_names="" used_keys="" sections="" has_group="" checker="" empty_unit="" problem=""
-  local section merge loop_line decision_line stage_ref block
-  tokens=$(grep -oE '(^|[[:space:]])#>[=a-zA-Z0-9_,+>-]+(\*[0-9]*)?' <<< "$PROMPT" | sed 's/^[[:space:]]//') || true
+  local section merge loop_line decision_line stage_ref block units="" unit spawn
+  local u_name u_typed u_leaves u_models
+  tokens=$(grep -oE '(^|[[:space:]])#>(,|\+|>|@[a-zA-Z0-9_~/.-]*[a-zA-Z0-9_]|[=a-zA-Z0-9_-])+(\*[0-9]*)?' <<< "$PROMPT" | sed 's/^[[:space:]]//') || true
   [ -n "$tokens" ] || return 0
   ORCHESTRATION_KIND="pipeline"
   token=$(head -1 <<< "$tokens")
@@ -434,7 +452,7 @@ build_pipeline() {
 
   parse_agent_tokens
   # One line per #:: token: "<set key>|<token>|<tag> <tag> ..."
-  combine_tokens=$(grep -oE '(^|[[:space:]])#::[a-zA-Z0-9_-]+(\+[a-zA-Z0-9_-]+)*:[=a-zA-Z0-9_,-]+' <<< "$PROMPT" | sed 's/^[[:space:]]//') || true
+  combine_tokens=$(grep -oE '(^|[[:space:]])#::[a-zA-Z0-9_-]+(\+[a-zA-Z0-9_-]+)*:(,|@[a-zA-Z0-9_~/.-]*[a-zA-Z0-9_]|[=a-zA-Z0-9_-])+' <<< "$PROMPT" | sed 's/^[[:space:]]//') || true
   while IFS= read -r tok; do
     [ -z "$tok" ] && continue
     body="${tok#\#::}"
@@ -454,8 +472,10 @@ build_pipeline() {
       used_keys+="$key"$'\n'
       while IFS= read -r name; do
         used_names+="$name"$'\n'
-        tags=$(awk -v n="$name" '$1 == n { print $2 }' <<< "$AGENT_PAIRS" | awk '!seen[$0]++' | tr '\n' ' ')
+        split_model_refs "$(awk -v n="$name" '$1 == n { print $2 }' <<< "$AGENT_PAIRS" | tr '\n' ' ')"
+        tags="$SPLIT_TAGS"
         expand_alone "$tags"
+        units+="$name (stage $n)|$tags|$EXPAND_LEAF_TAGS|$SPLIT_MODELS"$'\n'
         for t in $EXPAND_MISSING; do ORCHESTRATION_MISSING+=" $name:$t"; done
         if [ -z "$EXPAND_LEAF_TAGS" ] && [ -z "$empty_unit" ]; then empty_unit="stage $n's agent $name"; fi
         if [ -z "$checker" ] && [[ " $EXPAND_LEAF_TAGS " == *" $PIPELINE_CHECKER_TAG "* ]]; then checker="$n|$spec"; fi
@@ -465,7 +485,11 @@ build_pipeline() {
         fi
         section+=$'\n'"</agent>"
       done <<< "$names"
-      merge=$(awk -F'|' -v k="$key" '$1 == k { print $3 }' <<< "$combinators" | tr ' ' '\n' | grep '.' | awk '!seen[$0]++' | tr '\n' ' ' || true)
+      split_model_refs "$(awk -F'|' -v k="$key" '$1 == k { print $3 }' <<< "$combinators" | tr '\n' ' ')"
+      if [ -n "$SPLIT_MODELS" ]; then
+        echo "stage$n:combine: @$(sed 's/ *$//; s/ /, @/g' <<< "$SPLIT_MODELS") ignored; the merge runs in the main agent" >&2
+      fi
+      merge="$SPLIT_TAGS"
       [ -n "$merge" ] || merge="#all"
       expand_alone "$merge"
       for t in $EXPAND_MISSING; do ORCHESTRATION_MISSING+=" stage$n:combine:$t"; done
@@ -477,11 +501,13 @@ build_pipeline() {
     else
       if grep -qxF -- "$spec" <<< "$AGENT_NAMES"; then
         used_names+="$spec"$'\n'
-        tags=$(awk -v n="$spec" '$1 == n { print $2 }' <<< "$AGENT_PAIRS" | awk '!seen[$0]++' | tr '\n' ' ')
+        split_model_refs "$(awk -v n="$spec" '$1 == n { print $2 }' <<< "$AGENT_PAIRS" | tr '\n' ' ')"
       else
-        tags=$(comma_tags "$spec" | awk '!seen[$0]++' | tr '\n' ' ')
+        split_model_refs "$(comma_tags "$spec" | tr '\n' ' ')"
       fi
+      tags="$SPLIT_TAGS"
       expand_alone "$tags"
+      units+="stage $n|$tags|$EXPAND_LEAF_TAGS|$SPLIT_MODELS"$'\n'
       for t in $EXPAND_MISSING; do ORCHESTRATION_MISSING+=" stage$n:$t"; done
       if [ -z "$EXPAND_LEAF_TAGS" ] && [ -z "$empty_unit" ]; then empty_unit="stage $n"; fi
       if [ -z "$checker" ] && [[ " $EXPAND_LEAF_TAGS " == *" $PIPELINE_CHECKER_TAG "* ]]; then checker="$n|$spec"; fi
@@ -525,10 +551,18 @@ build_pipeline() {
     else
       decision_line="Decisions: each stage's findings go to the next stage as accepted; do not pause for the user."
     fi
+    tiers_begin
+    while IFS='|' read -r u_name u_typed u_leaves u_models; do
+      [ -z "$u_name" ] && continue
+      resolve_spawn "$u_name" "$u_typed" "$u_leaves" "$u_models"
+    done <<< "$units"
+    spawn=$(spawn_section)
     block="<pipeline>"$'\n'"$PIPELINE_INSTRUCTION"
     [ -n "$has_group" ] && block+=$'\n'"$PIPELINE_GROUP_INSTRUCTION"
     [ -n "$loop_line" ] && block+=$'\n'"$loop_line"
-    block+=$'\n'"$decision_line"$'\n'"$PIPELINE_OWNERSHIP_INSTRUCTION$sections"$'\n'"</pipeline>"
+    block+=$'\n'"$decision_line"$'\n'"$PIPELINE_OWNERSHIP_INSTRUCTION"
+    [ -n "$spawn" ] && block+=$'\n'"$spawn"
+    block+="$sections"$'\n'"</pipeline>"
     ORCHESTRATION_BLOCK="$block"
   fi
   EXPAND_LEAF_TAGS=""

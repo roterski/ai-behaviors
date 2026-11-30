@@ -180,3 +180,66 @@
               (is (= (session/mark-injection (hook-turns [first-prompt later])) inject))
               (is (= active new-active)))))
         (finally (fs/delete-tree home))))))
+
+(def ^:private tier-prompts
+  ["#:a:Review" "#:a:Review,@cheap #:b:challenge" "#:a:Code #:b:Test #:c:deep,@opus"
+   "#:a:challenge,@claude-opus-5-5" "#:a:challenge,@openrouter/~anthropic/claude-opus-latest."
+   "#:a:Review,@cheap,@strong #::a:diff,@x" "#:a:deep #::a+b:@x" "#:a:=test,=code"
+   "#>Test>Review>Code*" "#>Test,@cheap>r1+r2>Code,@fable #:r1:Review,@strong #:r2:challenge #::r1+r2:diff,@q"
+   "#>@strong>Code" "#Code #:a:Review" "#EXPLAIN #>Test>Review" "#:a:challenge"])
+
+(defn- tier-home!
+  "A fresh HOME whose tiers.json maps strong and cheap for claude-code, strong
+  only for eca, with a default of cheap; claude-code's aib-strong agent is
+  fresh, the rest missing."
+  []
+  (let [home (fs/create-temp-dir)
+        tiers (fs/path home ".config" "ai-behaviors" "tiers.json")
+        agent (fs/path home ".claude" "agents" "aib-strong.md")]
+    (fs/create-dirs (fs/parent tiers))
+    (spit (fs/file tiers) (json/generate-string {:tiers ["strong" "cheap"] :default "cheap"
+                                                 :hosts {:claude-code {:strong "opus" :cheap "haiku"}
+                                                         :eca {:strong "anthropic/claude-opus-5-5"}}}))
+    (fs/create-dirs (fs/parent agent))
+    (spit (fs/file agent) "x")
+    (fs/set-last-modified-time agent (java.nio.file.attribute.FileTime/fromMillis
+                                      (+ 1000 (.toMillis (fs/last-modified-time tiers)))))
+    home))
+
+(defn- hook-context-in
+  "additionalContext from hook `script` fed `payload`, in `home`."
+  [home script payload]
+  (let [{:keys [out]} (p/shell {:in (json/generate-string payload)
+                                :out :string :err :string :continue true
+                                :extra-env {"HOME" (str home)
+                                            "XDG_CONFIG_HOME" (str (fs/path home ".config"))}}
+                               "bash" (str (fs/path repo-dir "hooks" script)))]
+    (when-not (str/blank? out)
+      (let [json (json/parse-string out)]
+        (or (get-in json ["hookSpecificOutput" "additionalContext"])
+            (get json "additionalContext"))))))
+
+(deftest tier-parity-test
+  (let [home (tier-home!)
+        ctx-for (fn [host] (core/context {:repo-dir repo-dir :cwd repo-dir :home (str home)
+                                          :xdg-config-home (str (fs/path home ".config")) :host host}))
+        cc (ctx-for "claude-code")
+        eca (ctx-for "eca")]
+    (try
+      ;; one session per prompt: the hooks keep a session's behaviors in HOME
+      (doseq [[i prompt] (map-indexed vector tier-prompts)]
+        (testing (pr-str prompt)
+          (is (= (core-context cc prompt)
+                 (hook-context-in home "inject-behaviors.sh" {:prompt prompt :session_id (str "tier" i) :cwd repo-dir}))
+              "Claude Code hook")
+          (is (= (core-context eca prompt)
+                 (hook-context-in home "eca-inject-behaviors.sh" {:prompt prompt :chat_id (str "tier" i) :workspaces [repo-dir]}))
+              "ECA hook")))
+      (testing "the fixture exercises every kind of spawn line"
+        (let [all (str/join "\n" (map #(core-context cc %) tier-prompts))]
+          (doseq [s ["subagent type aib-strong" "general full-tool subagent with model opus"
+                     "is not a tier, and claude-code takes only" "from default" "from #=review"
+                     "Tier agents missing or older than tiers.json on claude-code: aib-cheap."]]
+            (is (str/includes? all s) s)))
+        (is (str/includes? (core-context eca "#:a:Review,@cheap") "tier cheap from @cheap is not mapped for eca")))
+      (finally (fs/delete-tree home)))))
