@@ -14,7 +14,8 @@ set -euo pipefail
 # --check treats aliases as current (Claude Code's sonnet, opus, haiku, fable,
 # and any id ending in -latest) and compares every other id with the host's
 # model list: `opencode models` for opencode, models.dev for claude-code and
-# eca. It exits 1 when a newer model of the same family is listed.
+# eca. It exits 1 when a newer model of the same family is listed; a dated
+# snapshot (-YYYYMMDD) is the same model as its undated id.
 # TIERS_MODEL_LIST, a file of model ids one per line, replaces those lists
 # (for tests).
 
@@ -115,11 +116,30 @@ model_list() {
 # "4.5.20250929") as "#": "claude-opus-5-5" and "claude-opus-6" are one family,
 # "gpt-5-mini" and "gpt-6" two.
 family() { sed -E 's/[0-9]+([-.][0-9]+)*/#/g' <<< "$1"; }
-# Its version: its digit groups, zero-padded for sorting.
-version() { grep -oE '[0-9]+' <<< "$1" | awk '{ printf "%08d.", $1 }'; }
+# Its snapshot date: a trailing 8-digit group ("claude-opus-4-5-20251101" ->
+# "20251101"), or nothing.
+snapshot_date() { grep -oE '[-.@][0-9]{8}$' <<< "$1" | tr -d '.@-' || true; }
+# Its version: its digit groups but the snapshot date, zero-padded for sorting.
+version() {
+  local id="$1" date
+  date=$(snapshot_date "$id")
+  [ -n "$date" ] && id="${id%?"$date"}"
+  grep -oE '[0-9]+' <<< "$id" | awk '{ printf "%08d.", $1 }'
+}
+# Is id $1 newer than id $2, of the same family: a higher version, or the same
+# version with a later snapshot date when both have one. A dated snapshot is
+# never newer than its undated id: it's the same model.
+newer_than() {
+  local va vb da db
+  va=$(version "$1"); vb=$(version "$2")
+  [[ "$va" > "$vb" ]] && return 0
+  [ "$va" = "$vb" ] || return 1
+  da=$(snapshot_date "$1"); db=$(snapshot_date "$2")
+  [ -n "$da" ] && [ -n "$db" ] && [[ "$da" > "$db" ]]
+}
 
 check_host() {
-  local host="$1" tier model list fam ver newer candidate stale=0
+  local host="$1" tier model list fam newer candidate stale=0
   list=""
   while IFS=$'\t' read -r tier model; do
     [ -z "$tier" ] && continue
@@ -133,12 +153,11 @@ check_host() {
       continue
     fi
     fam=$(family "$model")
-    ver=$(version "$model")
     newer=""
     while IFS= read -r candidate; do
       [ -n "$candidate" ] || continue
       [ "$(family "$candidate")" = "$fam" ] || continue
-      if [[ "$(version "$candidate")" > "$ver" ]] && [[ -z "$newer" || "$(version "$candidate")" > "$(version "$newer")" ]]; then
+      if newer_than "$candidate" "$model" && { [ -z "$newer" ] || newer_than "$candidate" "$newer"; }; then
         newer="$candidate"
       fi
     done <<< "$list"
