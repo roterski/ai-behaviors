@@ -5,9 +5,12 @@
   namespace knows nothing about any particular harness.
 
     echo '{\"prompt\":\"fix it #Frame\",\"session_id\":\"s1\",\"cwd\":\"/repo\"}' \\
-      | bb -cp src -m ai-behaviors.session ~/.local/state/my-harness/behaviors
+      | bb -cp src -m ai-behaviors.session ~/.local/state/my-harness/behaviors --host opencode
 
   Contract of `-main`:
+    args    <state-dir> [--host NAME]; NAME is the harness model tiers render
+            for (see ai-behaviors.core/resolve-spawn). Without it, a prompt
+            that uses a tier or an @x is refused.
     stdin   JSON {prompt, session_id, cwd}; each a string, or absent
     exit 0  stdout is the marked text to inject before the prompt; empty means none
     exit 1  the prompt must not be sent; stderr holds a one-line reason
@@ -171,15 +174,29 @@
        (when-let [line (some-> (ex-message e) str/split-lines first)]
          (str ": " line))))
 
-(defn -main
-  "See the namespace docstring for the contract."
-  [& [state-dir]]
-  (when (str/blank? state-dir)
-    (refuse! "usage: ai-behaviors.session <state-dir>  (request JSON on stdin)"))
+(def ^:private usage
+  "usage: ai-behaviors.session <state-dir> [--host NAME]  (request JSON on stdin)")
+
+(defn parse-args
+  "[state-dir & opts] -> {:state-dir … :host …}, or {:error usage}."
+  [args]
+  (let [[state-dir & opts] args]
+    (cond
+      (str/blank? state-dir) {:error usage}
+      (empty? opts) {:state-dir state-dir}
+      (and (= "--host" (first opts)) (= 2 (count opts)) (not (str/blank? (second opts))))
+      {:state-dir state-dir :host (second opts)}
+      :else {:error usage})))
+
+(defn- handle-request!
+  "Read the request on stdin, take the turn, print the injection or refuse."
+  [state-dir host]
   (let [request (try (json/parse-string (slurp *in*) true)
                      (catch Exception e (refuse! (str "Invalid request JSON: " (ex-message e)))))
         _ (some-> (request-error request) refuse!)
-        result (try (turn! (api/context (cond-> {} (:cwd request) (assoc :cwd (:cwd request))))
+        result (try (turn! (api/context (cond-> {}
+                                            (:cwd request) (assoc :cwd (:cwd request))
+                                            host (assoc :host host)))
                            state-dir request)
                     (catch clojure.lang.ExceptionInfo e {:refuse (ex-message e)})
                     ;; Disk full, an unwritable state dir, a session id too long
@@ -190,3 +207,10 @@
       (when-let [text (:inject result)]
         (print text)
         (flush)))))
+
+(defn -main
+  "See the namespace docstring for the contract."
+  [& args]
+  (let [{:keys [state-dir host error]} (parse-args args)]
+    (when error (refuse! error))
+    (handle-request! state-dir host)))

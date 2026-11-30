@@ -36,7 +36,7 @@ function isTypedText(part: { type: string }): part is TypedPart {
 async function injectionFor(request: { prompt: string; session_id: string; cwd: string }): Promise<Injection> {
   let proc: ReturnType<typeof Bun.spawn>
   try {
-    proc = Bun.spawn(["bb", "-cp", join(REPO_DIR, "src"), "-m", "ai-behaviors.session", STATE_DIR], {
+    proc = Bun.spawn(["bb", "-cp", join(REPO_DIR, "src"), "-m", "ai-behaviors.session", STATE_DIR, "--host", "opencode"], {
       cwd: request.cwd,
       stdin: new Blob([JSON.stringify(request)]),
       stdout: "pipe",

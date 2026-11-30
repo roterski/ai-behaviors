@@ -311,6 +311,46 @@ Pick the group's combinator for the stage after it: `#diff` keeps only disagreem
 - **The main agent relays.** As with subagents, nothing but the model enforces order and copying. Through a prototype of this hook in Claude Code, opus and sonnet ran every stage in order with its text exact (14 of 14 spawns across three models), passed 80–93% of each stage's output on verbatim, paused at Review and ended on the last Review with a report (`ai/spike/pipeline-hook-e2e.finding.md`). Haiku kept order and stage text but paused at Test under an earlier wording that let any stage pause. Through this hook, all three models (opus, sonnet, haiku) ran it as written: 15 of 15 spawns in order with exact text, 81–94% of each output passed on, all paused at Review and ended on the last Review (`tests/dogfood/pipelines/KEY.md`). One run per model, fresh sessions only.
 - `#CLEAR` cannot be combined with a `#>` token. `#EXPLAIN` explains the pipeline.
 
+### Model tiers
+
+Say how strong a subagent's model should be, per agent or stage, and let each harness map that to a model you'd accept there:
+
+```
+#:a:Review #:b:Review,@cheap #::a+b:diff
+#>Test,@cheap>Review>Code,@opus
+```
+
+A tier is a name you define in `~/.config/ai-behaviors/tiers.json` (under `$XDG_CONFIG_HOME` when set), strongest first, with each harness's model for it:
+
+```json
+{"tiers": ["strong", "cheap"],
+ "default": null,
+ "hosts": {
+   "claude-code": {"strong": "opus", "cheap": "haiku"},
+   "opencode":    {"strong": "openrouter/~anthropic/claude-sonnet-latest",
+                   "cheap":  "openrouter/~google/gemini-flash-latest"},
+   "eca":         {"strong": "anthropic/claude-opus-5-5"}}}
+```
+
+Then run `./tiers-sync`. It writes one agent per mapped tier into each harness's agents dir (`~/.claude/agents/`, `~/.config/opencode/agents/`, `~/.config/eca/agents/`) as `aib-<tier>.md`: frontmatter with the model, no body. The installers run it too when `tiers.json` exists.
+
+A subagent's model comes from the first of:
+
+| Source | Example | |
+|---|---|---|
+| `@x` in its tag list | `#:a:Review,@cheap`, `#>Code,@strong` | A tier name, else an exact model. One per agent or stage; on a `#::` merge it's ignored, with a warning |
+| The strongest `tier` file among its tags | `behaviors/=code/tier` holds `strong` | `=code`, `=review`, `=debug`, `=refactor` and `=test` ship as `strong`. Override per project or user like any behavior file |
+| `"default"` in `tiers.json` | `"default": "cheap"` | |
+| Nothing | | The harness picks, as before |
+
+With a tier or `@x` in play, the hook adds a `<spawn>` section to the `<subagents>` or `<pipeline>` block: which agent type or model each spawn uses, and a line for the main agent to report, such as `a → strong → opus (from #=review)`. Without one, the block is unchanged. Without `tiers.json`, `tier` files and `"default"` do nothing; an `@x` still resolves as an exact model.
+
+- **Each harness takes what it can.** A tier mapped for the harness spawns `aib-<tier>`. An exact model works on Claude Code only, and only as `sonnet`, `opus`, `haiku` or `fable`: opencode has no per-spawn model, and whether ECA does is untested. Anything else is spawned with no model override, and the report says why (`a → inherited (tier cheap from @cheap is not mapped for eca)`).
+- **Stale agents are flagged.** When a tier's agent file is missing or older than `tiers.json`, the `<spawn>` section asks the main agent to tell you to run `./tiers-sync`. The hook never writes files.
+- **`./tiers-sync --check`** names newer models for ids that pin a version, from `opencode models` or models.dev; aliases (`opus`, any `…-latest`) count as current. It exits 1 when one is stale.
+- **Your own agent files are safe.** `./tiers-sync` only touches files carrying its marker line; it removes its own files for tiers you unmap.
+- **The main agent relays.** As with subagents, nothing but the model makes it use the agent type it was given; the report lines make a miss visible.
+
 ### Methodology composition
 
 Modes define the interaction loop. Behaviors fill in the methodology. The same mode with different behaviors produces different approaches:
@@ -467,9 +507,13 @@ behaviors/
 │   ├── README.md      # human docs: what, why, rules, common prompts
 │   ├── prompt.md      # terse text injected into the LLM's context
 │   ├── compose        # (composites only) hashtags this composite expands to
+│   ├── tier           # (optional) model tier for subagents carrying it
 │   └── catalog        # (optional, empty) append the behavior catalog to this behavior
 hooks/
-└── inject-behaviors.sh
+├── inject-behaviors.sh
+├── eca-inject-behaviors.sh
+└── tiers.sh           # model tiers, sourced by both hooks
+tiers-sync             # tier agents from tiers.json; --check for stale models
 opencode/
 └── ai-behaviors.ts    # opencode plugin; calls ai-behaviors.session
 src/ai_behaviors/
@@ -485,6 +529,7 @@ From the repo root:
 - `bash tests/test-inject-behaviors.sh` and `bash tests/test-eca-inject-behaviors.sh` — the Claude Code and ECA hooks (need `jq`)
 - `bb test` — the Clojure API and `ai-behaviors.session`, standalone
 - `bb parity` — both hooks inject exactly what `ai-behaviors.core` does, for the shipped behaviors, and the Claude Code hook's reminder matches `core/reminder-context` (needs `bash` and `jq`)
+- `tests/dogfood/tiers/KEY.md` — model tiers through the real hook and plugin: which agent each spawn ran as
 - `tests/dogfood/opencode/KEY.md` — a manual run of the opencode plugin: install, injection, stickiness, `#CLEAR`/`#EXPLAIN`, refusal
 - `tests/dogfood/converge/KEY.md` — a manual end-to-end run of `#Collate` → `#Converge` → Crux loop, with planted flaws and pass/fail checks
 - `tests/dogfood/stepback/KEY.md` — a manual run of a stuck session → `#Stepback` → fresh-session handoff, with plants and pass/fail checks
