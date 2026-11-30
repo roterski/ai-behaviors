@@ -306,7 +306,7 @@
         "a plain tag list still ends before a full stop"))
   (testing "pipeline stages and groups carry @x too"
     (let [p (core/parse-pipeline "#:r1:challenge,@cheap #::r1+r2:diff,@x #>Test,@strong>r1+r2>Code")]
-      (is (= {:label "Test,@strong" :kind :tags :tags ["#Test"] :models ["strong"]} (first (:stages p))))
+      (is (= {:label "Test" :kind :tags :tags ["#Test"] :models ["strong"]} (first (:stages p))))
       (is (= ["cheap"] (:models (first (:agents (second (:stages p)))))))
       (is (= ["#diff"] (:merge-tags (second (:stages p)))))
       (is (= ["x"] (:merge-models (second (:stages p)))))))
@@ -321,7 +321,7 @@
         (is (= {:tiers ["strong"] :default nil :hosts {"eca" {} "claude-code" {"strong" "opus"}}}
                (core/tiers-config ctx))))))
   (testing "malformed: nil tiers, a :problem"
-    (doseq [bad ["not json" "[]" "{\"tiers\":[]}" "{\"tiers\":[1]}" "{\"tiers\":[\"a\"],\"default\":2}" "{\"tiers\":[\"a\"],\"hosts\":[]}"]]
+    (doseq [bad ["not json" "[]" "{\"tiers\":[]}" "{\"tiers\":[1]}" "{\"tiers\":[\"a b\"]}" "{\"tiers\":[\"x/y\"]}" "{\"tiers\":[\"a\"],\"default\":2}" "{\"tiers\":[\"a\"],\"hosts\":[]}"]]
       (with-tiers "claude-code" bad
         (fn [ctx _ _]
           (is (str/includes? (:problem (core/tiers-config ctx)) "not a valid tiers config") bad)))))
@@ -341,6 +341,9 @@
         (is (= ["- a: general full-tool subagent with model fable; report: a → fable (from @fable)"
                 "- b: general full-tool subagent, no model override; report: b → inherited (@claude-opus-5-5 is not a tier, and claude-code takes only sonnet, opus, haiku, fable)"]
                (spawn-lines ctx "#:a:challenge,@fable #:b:challenge,@claude-opus-5-5"))))
+      (testing "an exact model the host can't take falls through to the tier file, and says so"
+        (is (= ["- a: subagent type aib-strong; report: a → strong → opus (from #=code; @claude-opus-5-5 is not a tier, and claude-code takes only sonnet, opus, haiku, fable)"]
+               (spawn-lines ctx "#:a:=code,@claude-opus-5-5"))))
       (testing "a tier name wins over an alias of the same name"
         (with-tiers "claude-code" "{\"tiers\":[\"opus\"],\"hosts\":{\"claude-code\":{\"opus\":\"sonnet\"}}}"
           (fn [ctx2 _ _]
@@ -355,7 +358,7 @@
       (fn [ctx _ _]
         (is (= ["- a: general full-tool subagent, no model override; report: a → inherited (tier cheap from default is not mapped for opencode)"
                 "- b: subagent type aib-strong; report: b → strong → x/y (from #=code)"
-                "- c: general full-tool subagent, no model override; report: c → inherited (@opus is not a tier, and opencode can't set a model per spawn)"]
+                "- c: general full-tool subagent, no model override; report: c → inherited (tier cheap from default is not mapped for opencode; @opus is not a tier, and opencode can't set a model per spawn)"]
                (spawn-lines ctx "#:a:challenge #:b:=code #:c:challenge,@opus"))))))
   (testing "no tiers.json: tier files and default do nothing, so no <spawn> at all"
     (with-tiers "claude-code" nil
@@ -387,12 +390,12 @@
       (fn [ctx _ _]
         (is (= "stage 1 has no known behavior"
                (:problem (core/orchestration-context ctx "#>@strong>=code")))))))
-  (testing "no host: a tier or @x throws; nothing tiered doesn't"
+  (testing "no host: nothing is tiered, so no <spawn>, as for a library caller"
     (with-tiers nil tiers-json
       (fn [ctx _ _]
-        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"need a host"
-                              (core/orchestration-context ctx "#:a:=code")))
-        (is (some? (core/orchestration-context ctx "#:a:challenge")))))))
+        (is (nil? (spawn-lines ctx "#:a:=code #:b:challenge,@opus")))
+        (is (= (:text (core/orchestration-context ctx "#:a:=code"))
+               (:text (core/orchestration-context (assoc ctx :tiers-file "/nonexistent" :cache (atom {})) "#:a:=code"))))))))
 
 (deftest spawn-section-test
   (with-tiers "claude-code" tiers-json
@@ -413,13 +416,14 @@
         (testing "group members are named with their stage"
           (is (str/includes? (text "#:r1:=code #:r2:challenge #>=test>r1+r2")
                              "- r1 (stage 2): subagent type aib-strong")))
-        (testing "stale: missing, or older than tiers.json; fresh after a sync"
+        (testing "stale: missing, unmarked, or another model; current when marker and model match"
           (is (str/includes? (text "#:a:=code #:b:=test")
-                             "Tier agents missing or older than tiers.json on claude-code: aib-strong aib-cheap. Tell the user to run ./tiers-sync in the ai-behaviors repo."))
+                             "Tier agents missing or out of date on claude-code: aib-strong aib-cheap. Tell the user to run ./tiers-sync in the ai-behaviors repo."))
           (fs/create-dirs agents-dir)
-          (doseq [t ["strong" "cheap"]]
-            (spit (fs/file agents-dir (str "aib-" t ".md")) "x")
-            (fs/set-last-modified-time (fs/path agents-dir (str "aib-" t ".md"))
-                                       (java.nio.file.attribute.FileTime/fromMillis
-                                        (+ 1000 (.toMillis (fs/last-modified-time (:tiers-file ctx)))))))
-          (is (not (str/includes? (text "#:a:=code #:b:=test") "Tier agents missing"))))))))
+          (let [agent! (fn [tier & lines] (spit (fs/file agents-dir (str "aib-" tier ".md")) (str/join "\n" lines)))]
+            (agent! "strong" "---" "model: opus" "---")
+            (agent! "cheap" "---" core/tier-agent-marker "model: sonnet" "---")
+            (is (str/includes? (text "#:a:=code #:b:=test") "out of date on claude-code: aib-strong aib-cheap."))
+            (agent! "strong" "---" core/tier-agent-marker "model: opus" "---")
+            (agent! "cheap" "---" core/tier-agent-marker "model: haiku" "---")
+            (is (not (str/includes? (text "#:a:=code #:b:=test") "Tier agents missing")))))))))

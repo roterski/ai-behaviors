@@ -101,7 +101,7 @@
                              :out :string :err :string :continue true
                              :extra-env {"HOME" (str home)
                                          "XDG_CONFIG_HOME" (str (fs/path home ".config"))}}
-                            "bb" "-cp" (str (fs/path repo-dir "src")) "-m" "ai-behaviors.session" state-dir)
+                            "bb" "-cp" (str (fs/path repo-dir "src")) "-m" "ai-behaviors.session" state-dir "--host" "opencode")
                    [:exit :out :err])
       (finally (fs/delete-tree home)))))
 
@@ -289,9 +289,8 @@
 ;; --- Model tiers ---------------------------------------------------------------
 
 (deftest parse-args-test
-  (is (= {:state-dir "s"} (session/parse-args ["s"])))
   (is (= {:state-dir "s" :host "opencode"} (session/parse-args ["s" "--host" "opencode"])))
-  (doseq [bad [[] [""] ["s" "--host"] ["s" "--host" ""] ["s" "--hots" "x"] ["s" "--host" "a" "b"]]]
+  (doseq [bad [[] [""] ["s"] ["s" "--host"] ["s" "--host" ""] ["s" "--hots" "x"] ["s" "--host" "a" "b"]]]
     (is (:error (session/parse-args bad)) (pr-str bad))))
 
 (defn- run-main-args
@@ -317,10 +316,12 @@
           (is (zero? exit))
           (is (str/includes? out "- a: subagent type aib-strong; report: a → strong → x/y (from #=code)"))
           (is (str/includes? out "(@opus is not a tier, and opencode can't set a model per spawn)"))))
-      (testing "no --host: a tiered prompt is refused, an untiered one isn't"
-        (is (= {:exit 1 :out "" :err "model tiers need a host: pass --host\n"}
-               (run-main-args home [state-dir] (req "#:a:Code"))))
-        (is (zero? (:exit (run-main-args home [state-dir] (req "#:a:challenge"))))))
-      (testing "a bad --host is a usage error"
-        (is (= 1 (:exit (run-main-args home [state-dir "--host"] (req "#Frame"))))))
+      (testing "an exact model opencode can't take falls back to the tier file"
+        (let [{:keys [out]} (run-main-args home [state-dir "--host" "opencode"] (req "#:a:Code,@opus"))]
+          (is (str/includes? out "- a: subagent type aib-strong; report: a → strong → x/y (from #=code; @opus is not a tier, and opencode can't set a model per spawn)"))))
+      (testing "no or a bad --host is a usage error, whatever the prompt"
+        (doseq [args [[state-dir] [state-dir "--host"]]]
+          (let [{:keys [exit err]} (run-main-args home args (req "#Frame"))]
+            (is (= 1 exit) (pr-str args))
+            (is (str/includes? err "--host NAME") (pr-str args)))))
       (finally (fs/delete-tree home)))))
