@@ -1442,13 +1442,41 @@ assert_contains "$OUT" "Tier agents missing or out of date on claude-code: aib-s
 
 run_test "tiers_stale_when_model_changes_not_when_another_host_syncs"
 write_tiers '{"tiers":["strong","cheap"],"hosts":{"claude-code":{"strong":"m-strong","cheap":"m-cheap"},"opencode":{"strong":"x/y"}}}'
+XDG_CONFIG_HOME="$TEST_HOME/.config" "$REPO_DIR/tiers-sync" --host opencode > /dev/null
 OUT=$(invoke "#:a:Code" | context_of)
-assert_not_contains "$OUT" "Tier agents missing" && \
+assert_eq "$(sed -n 's/^model: //p' "$TEST_HOME/.config/opencode/agents/aib-strong.md")" "x/y" && \
+  assert_not_contains "$OUT" "Tier agents missing" && \
   write_tiers '{"tiers":["strong","cheap"],"hosts":{"claude-code":{"strong":"m-other","cheap":"m-cheap"}}}' && \
   OUT=$(invoke "#:a:Code" | context_of) && \
   assert_contains "$OUT" "Tier agents missing or out of date on claude-code: aib-strong." && \
   sync_tiers && \
   write_tiers '{"tiers":["strong","cheap"],"hosts":{"claude-code":{"strong":"m-strong","cheap":"m-cheap"}}}' && sync_tiers && pass
+
+run_test "tiers_sync_check_snapshot_dates"
+# ./tiers-sync --check against models.txt; prints its output, then "exit=N"
+check_models() {
+  local code=0
+  XDG_CONFIG_HOME="$TEST_HOME/.config" TIERS_MODEL_LIST="$TEST_HOME/models.txt" "$REPO_DIR/tiers-sync" --check --host eca || code=$?
+  echo "exit=$code"
+}
+write_tiers '{"tiers":["a","b","c","d"],"hosts":{"eca":{"a":"p/claude-opus-4-5","b":"p/claude-opus-4-5-20251001","c":"p/gpt-5-mini","d":"p/claude-opus-4-6"}}}'
+printf '%s\n' p/claude-opus-4-5 p/claude-opus-4-5-20251101 p/claude-opus-4-5-20251001 p/gpt-5-mini p/gpt-6 p/claude-opus-4-6 > "$TEST_HOME/models.txt"
+CHECK=$(check_models)
+assert_contains "$CHECK" "eca a: p/claude-opus-4-5 is stale: p/claude-opus-4-6 is listed" && \
+  assert_contains "$CHECK" "eca b: p/claude-opus-4-5-20251001 is stale: p/claude-opus-4-6 is listed" && \
+  assert_contains "$CHECK" "eca c: p/gpt-5-mini (newest listed)" && \
+  assert_contains "$CHECK" "eca d: p/claude-opus-4-6 (newest listed)" && \
+  assert_contains "$CHECK" "exit=1" && \
+  write_tiers '{"tiers":["a","b"],"hosts":{"eca":{"a":"p/claude-opus-4-6","b":"p/claude-opus-4-5-20251001"}}}' && \
+  printf '%s\n' p/claude-opus-4-6 p/claude-opus-4-6-20260101 p/claude-opus-4-5-20251001 p/claude-opus-4-5-20251101 > "$TEST_HOME/models.txt" && \
+  CHECK=$(check_models) && \
+  assert_contains "$CHECK" "eca a: p/claude-opus-4-6 (newest listed)" && \
+  assert_contains "$CHECK" "eca b: p/claude-opus-4-5-20251001 is stale: p/claude-opus-4-6 is listed" && \
+  write_tiers '{"tiers":["b"],"hosts":{"eca":{"b":"p/claude-opus-4-5-20251001"}}}' && \
+  printf '%s\n' p/claude-opus-4-5 p/claude-opus-4-5-20251001 p/claude-opus-4-5-20251101 > "$TEST_HOME/models.txt" && \
+  CHECK=$(check_models) && \
+  assert_contains "$CHECK" "eca b: p/claude-opus-4-5-20251001 is stale: p/claude-opus-4-5-20251101 is listed" && pass
+write_tiers '{"tiers":["strong","cheap"],"hosts":{"claude-code":{"strong":"m-strong","cheap":"m-cheap"}}}'
 
 run_test "tiers_unusable_exact_model_falls_back_to_tier_file"
 OUT=$(invoke "#:a:Code,@claude-opus-5-5" | context_of)
