@@ -14,7 +14,8 @@
 
   Semantics follow the Claude Code hook: a prompt with hashtags replaces the
   session's active set, one without them gets a reminder of it, #CLEAR drops
-  it and #EXPLAIN explains a set without activating it.
+  it and #EXPLAIN explains a set without activating it. #:, #:: and #> tokens
+  add their one-shot <subagents> or <pipeline> block, as in the hook.
 
   The injected text is wrapped in <ai-behaviors>…</ai-behaviors>, and such
   blocks are skipped when the prompt is parsed. A harness that shows the
@@ -51,25 +52,37 @@
   [prompt]
   (str/replace (or prompt "") injection-block ""))
 
+(defn- join-injections
+  "Non-blank `parts` joined by a newline, as the hook joins its main text and
+  its <subagents> or <pipeline> block; nil when none."
+  [& parts]
+  (some->> (remove str/blank? parts) seq (str/join "\n")))
+
 (defn- respond-unmarked
   "`respond`, before marking: the injection is plain text, and a broken
-  behavior set throws."
+  behavior set throws.
+
+  A #:, #:: or #> token adds its one-shot block after whatever the hashtags
+  inject, and never enters the stored set."
   [ctx active prompt]
   (let [tags (core/parse-hashtags prompt)
-        keep-active {:inject (core/reminder-context ctx active) :active active}]
+        orchestration (core/orchestration-context ctx prompt)
+        block (:text orchestration)
+        keep-active {:inject (join-injections (core/reminder-context ctx active) block)
+                     :active active}]
     (cond
       (empty? tags)
       keep-active
 
       (some #{"#CLEAR"} tags)
-      (if (next tags)
+      (if (or (next tags) orchestration)
         {:refuse clear-conflict}
         {:inject nil :active []})
 
       (some #{"#EXPLAIN"} tags)
       (let [explained (or (seq (remove #{"#EXPLAIN"} tags)) (seq active))]
-        (if explained
-          {:inject (core/explain-context ctx (vec explained)) :active active}
+        (if (or explained block)
+          {:inject (core/explain-context ctx (vec explained) orchestration) :active active}
           {:refuse nothing-to-explain}))
 
       :else
@@ -77,7 +90,8 @@
         (if (empty? (:leaves expansion))
           ;; Every hashtag unknown: keep the set rather than wipe it.
           keep-active
-          {:inject (core/injection-context ctx expansion) :active (:leaves expansion)})))))
+          {:inject (join-injections (core/injection-context ctx expansion) block)
+           :active (:leaves expansion)})))))
 
 (defn respond
   "What to do with `prompt` while `active` (a vector of leaf tags, possibly

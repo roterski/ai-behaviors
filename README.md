@@ -380,6 +380,7 @@ It differs from the Claude Code hook in three ways:
 - **Headless prompts are quoted.** `opencode run` wraps every argument containing a space in literal quotes, so `opencode run "#CLEAR"` works but `opencode run "#CLEAR now"` sends `"#CLEAR now"`, where `#CLEAR` doesn't count. Give a leading hashtag its own argument: `opencode run '#Frame' 'add feature X'`.
 
 Behaviors stay active per session, as with the hook: a prompt without hashtags gets a short reminder of the active set, and `#CLEAR` and `#EXPLAIN` work as described in [Meta-Keywords](#meta-keywords).
+[Subagent](#subagents) and [pipeline](#pipelines) tokens work as with the hook: their block follows the behaviors, and they never change the active set. opencode's main agent spawns them with its task tool; their relay has not been measured on opencode.
 State is kept in `~/.config/opencode/.behaviors/<session id>` (under `$XDG_CONFIG_HOME` when that is set).
 
 ## Uninstall

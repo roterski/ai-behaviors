@@ -2,6 +2,7 @@
   "First-turn injection must be identical from the Claude Code hook, the ECA
   hook and ai-behaviors.core, for the shipped behaviors in this repo."
   (:require [ai-behaviors.core :as core]
+            [ai-behaviors.session :as session]
             [babashka.fs :as fs]
             [babashka.process :as p]
             [cheshire.core :as json]
@@ -117,3 +118,65 @@
           (let [active (:leaves (core/expand-tags ctx (core/parse-hashtags prompt)))]
             (is (= (hook-second-turn prompt) (core/reminder-context ctx active))))))
       (finally (fs/delete-tree home)))))
+
+(defn- hook-refusal
+  "[exit-code first-stderr-line] of the Claude Code hook for `prompt`, in a fresh HOME."
+  [prompt]
+  (let [home (fs/create-temp-dir)]
+    (try
+      (let [{:keys [exit err]} (p/shell {:in (json/generate-string {:prompt prompt :session_id "parity" :cwd repo-dir})
+                                         :out :string :err :string :continue true
+                                         :extra-env {"HOME" (str home)
+                                                     "XDG_CONFIG_HOME" (str (fs/path home ".config"))}}
+                                        "bash" (str (fs/path repo-dir "hooks" "inject-behaviors.sh")))]
+        [exit (last (str/split-lines err))])
+      (finally (fs/delete-tree home)))))
+
+(deftest session-first-turn-parity-test
+  (let [home (fs/create-temp-dir)
+        ctx (core/context {:repo-dir repo-dir :cwd repo-dir :home (str home)
+                           :xdg-config-home (str (fs/path home ".config"))})]
+    (try
+      (doseq [prompt prompts]
+        (testing (pr-str prompt)
+          (let [{:keys [inject refuse]} (session/respond ctx [] prompt)]
+            (if refuse
+              ;; The hook blocks the same prompts: exit 2, its reason on stderr.
+              (is (= [2 refuse] (hook-refusal prompt)) "refused as the hook refuses")
+              (is (= (session/mark-injection (core-context ctx prompt)) inject)
+                  "opencode session command")))))
+      (finally (fs/delete-tree home)))))
+
+(defn- hook-turns
+  "additionalContext from the Claude Code hook for the last of `prompts`, run in
+  order in one session and one fresh HOME."
+  [prompts]
+  (let [home (fs/create-temp-dir)
+        run (fn [prompt]
+              (:out (p/shell {:in (json/generate-string {:prompt prompt :session_id "parity" :cwd repo-dir})
+                              :out :string :err :string :continue true
+                              :extra-env {"HOME" (str home)
+                                          "XDG_CONFIG_HOME" (str (fs/path home ".config"))}}
+                             "bash" (str (fs/path repo-dir "hooks" "inject-behaviors.sh")))))]
+    (try
+      (let [out (last (mapv run prompts))]
+        (when-not (str/blank? out)
+          (get-in (json/parse-string out) ["hookSpecificOutput" "additionalContext"])))
+      (finally (fs/delete-tree home)))))
+
+(deftest session-orchestration-turn-parity-test
+  (testing "a #: or #> token on a later turn adds its block to the reminder, and leaves the set alone"
+    (let [home (fs/create-temp-dir)
+          ctx (core/context {:repo-dir repo-dir :cwd repo-dir :home (str home)
+                             :xdg-config-home (str (fs/path home ".config"))})]
+      (try
+        (doseq [[first-prompt later] [["#Spike" "go on #:a:challenge"]
+                                      ["#Frame" "go on #>Test>Review*2"]
+                                      ["#Frame" "go on #:a:nope"]
+                                      ["#Code" "#nonexistent #:a:challenge #::a:diff"]]]
+          (testing (pr-str [first-prompt later])
+            (let [active (:active (session/respond ctx [] first-prompt))
+                  {:keys [inject] new-active :active} (session/respond ctx active later)]
+              (is (= (session/mark-injection (hook-turns [first-prompt later])) inject))
+              (is (= active new-active)))))
+        (finally (fs/delete-tree home))))))
