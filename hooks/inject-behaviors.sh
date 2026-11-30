@@ -427,7 +427,7 @@ group_set_key() { LC_ALL=C sort -u <<< "$1" | tr '\n' ' '; }
 # when the prompt has a #> token; adds unknown tags to ORCHESTRATION_MISSING
 # (" stage1:#nope r1:#x stage2:combine:#y").
 build_pipeline() {
-  local tokens token body specs digits cap="" spec n=0 name names key tags t tok
+  local tokens token body specs digits cap="" spec label n=0 name names key tags t tok
   local combine_tokens combinators=""
   local used_names="" used_keys="" sections="" has_group="" checker="" empty_unit="" problem=""
   local section merge loop_line decision_line stage_ref block units="" unit spawn
@@ -466,7 +466,10 @@ build_pipeline() {
   while IFS= read -r spec; do
     [ -z "$spec" ] && continue
     n=$((n + 1))
-    section="<stage n=\"$n\" name=\"$spec\">"
+    # a tag-list stage's label drops its @x items (Test,@cheap -> Test); stage-label in core
+    label="$spec"
+    [[ "$spec" == *"+"* ]] || label=$(sed -E 's/(^|,)@[^,]*//g; s/^,//' <<< "$spec")
+    section="<stage n=\"$n\" name=\"$label\">"
     if [[ "$spec" == *"+"* ]]; then
       has_group=1
       names=$(group_names "$spec")
@@ -480,7 +483,7 @@ build_pipeline() {
         units+="$name (stage $n)|$tags|$EXPAND_LEAF_TAGS|$SPLIT_MODELS"$'\n'
         for t in $EXPAND_MISSING; do ORCHESTRATION_MISSING+=" $name:$t"; done
         if [ -z "$EXPAND_LEAF_TAGS" ] && [ -z "$empty_unit" ]; then empty_unit="stage $n's agent $name"; fi
-        if [ -z "$checker" ] && [[ " $EXPAND_LEAF_TAGS " == *" $PIPELINE_CHECKER_TAG "* ]]; then checker="$n|$spec"; fi
+        if [ -z "$checker" ] && [[ " $EXPAND_LEAF_TAGS " == *" $PIPELINE_CHECKER_TAG "* ]]; then checker="$n|$label"; fi
         section+=$'\n'"<agent name=\"$name\">"
         if [ -n "$BLOCKS_TEXT" ]; then
           section+=$'\n'"$BLOCKS_TEXT"$'\n'"$FRAMEWORK"
@@ -512,7 +515,7 @@ build_pipeline() {
       units+="stage $n|$tags|$EXPAND_LEAF_TAGS|$SPLIT_MODELS"$'\n'
       for t in $EXPAND_MISSING; do ORCHESTRATION_MISSING+=" stage$n:$t"; done
       if [ -z "$EXPAND_LEAF_TAGS" ] && [ -z "$empty_unit" ]; then empty_unit="stage $n"; fi
-      if [ -z "$checker" ] && [[ " $EXPAND_LEAF_TAGS " == *" $PIPELINE_CHECKER_TAG "* ]]; then checker="$n|$spec"; fi
+      if [ -z "$checker" ] && [[ " $EXPAND_LEAF_TAGS " == *" $PIPELINE_CHECKER_TAG "* ]]; then checker="$n|$label"; fi
       if [ -n "$BLOCKS_TEXT" ]; then
         section+=$'\n'"$BLOCKS_TEXT"$'\n'"$FRAMEWORK"
       fi

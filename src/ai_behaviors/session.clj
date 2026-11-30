@@ -8,9 +8,9 @@
       | bb -cp src -m ai-behaviors.session ~/.local/state/my-harness/behaviors --host opencode
 
   Contract of `-main`:
-    args    <state-dir> [--host NAME]; NAME is the harness model tiers render
-            for (see ai-behaviors.core/resolve-spawn). Without it, a prompt
-            that uses a tier or an @x is refused.
+    args    <state-dir> --host NAME; NAME is the harness model tiers render
+            for (see ai-behaviors.core/resolve-spawn). Missing or extra
+            args: usage on stderr, exit 1.
     stdin   JSON {prompt, session_id, cwd}; each a string, or absent
     exit 0  stdout is the marked text to inject before the prompt; empty means none
     exit 1  the prompt must not be sent; stderr holds a one-line reason
@@ -175,18 +175,16 @@
          (str ": " line))))
 
 (def ^:private usage
-  "usage: ai-behaviors.session <state-dir> [--host NAME]  (request JSON on stdin)")
+  "usage: ai-behaviors.session <state-dir> --host NAME  (request JSON on stdin)")
 
 (defn parse-args
-  "[state-dir & opts] -> {:state-dir … :host …}, or {:error usage}."
+  "[state-dir \"--host\" host] -> {:state-dir … :host …}, or {:error usage}.
+  The host is required: it names the harness model tiers map to (opencode)."
   [args]
-  (let [[state-dir & opts] args]
-    (cond
-      (str/blank? state-dir) {:error usage}
-      (empty? opts) {:state-dir state-dir}
-      (and (= "--host" (first opts)) (= 2 (count opts)) (not (str/blank? (second opts))))
-      {:state-dir state-dir :host (second opts)}
-      :else {:error usage})))
+  (let [[state-dir flag host & more] args]
+    (if (and (not (str/blank? state-dir)) (= "--host" flag) (not (str/blank? host)) (empty? more))
+      {:state-dir state-dir :host host}
+      {:error usage})))
 
 (defn- handle-request!
   "Read the request on stdin, take the turn, print the injection or refuse."
@@ -194,9 +192,8 @@
   (let [request (try (json/parse-string (slurp *in*) true)
                      (catch Exception e (refuse! (str "Invalid request JSON: " (ex-message e)))))
         _ (some-> (request-error request) refuse!)
-        result (try (turn! (api/context (cond-> {}
-                                            (:cwd request) (assoc :cwd (:cwd request))
-                                            host (assoc :host host)))
+        result (try (turn! (api/context (cond-> {:host host}
+                                            (:cwd request) (assoc :cwd (:cwd request))))
                            state-dir request)
                     (catch clojure.lang.ExceptionInfo e {:refuse (ex-message e)})
                     ;; Disk full, an unwritable state dir, a session id too long

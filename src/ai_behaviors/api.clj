@@ -51,7 +51,9 @@
 (defn context
   "The lookup context used by default: this repo's behaviors, plus any
   user-local and project-local ones. Pass overrides (`:repo-dir`, `:cwd`,
-  `:home`, `:xdg-config-home`) to point somewhere else."
+  `:home`, `:xdg-config-home`) to point somewhere else, and `:host`
+  (\"claude-code\", \"eca\" or \"opencode\") to render model tiers for that
+  harness; without it, no <spawn> section."
   ([] (context {}))
   ([overrides]
    (core/context (merge {:repo-dir @bundled-dir

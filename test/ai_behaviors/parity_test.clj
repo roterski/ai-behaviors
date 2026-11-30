@@ -186,12 +186,13 @@
    "#:a:challenge,@claude-opus-5-5" "#:a:challenge,@openrouter/~anthropic/claude-opus-latest."
    "#:a:Review,@cheap,@strong #::a:diff,@x" "#:a:deep #::a+b:@x" "#:a:=test,=code"
    "#>Test>Review>Code*" "#>Test,@cheap>r1+r2>Code,@fable #:r1:Review,@strong #:r2:challenge #::r1+r2:diff,@q"
-   "#>@strong>Code" "#Code #:a:Review" "#EXPLAIN #>Test>Review" "#:a:challenge"])
+   "#>@strong>Code" "#Code #:a:Review" "#EXPLAIN #>Test>Review" "#:a:challenge"
+   "#:a:Code,@claude-opus-5-5" "#>Test,@gpt-5>Review*2"])
 
 (defn- tier-home!
   "A fresh HOME whose tiers.json maps strong and cheap for claude-code, strong
   only for eca, with a default of cheap; claude-code's aib-strong agent is
-  fresh, the rest missing."
+  current, the rest missing."
   []
   (let [home (fs/create-temp-dir)
         tiers (fs/path home ".config" "ai-behaviors" "tiers.json")
@@ -201,9 +202,7 @@
                                                  :hosts {:claude-code {:strong "opus" :cheap "haiku"}
                                                          :eca {:strong "anthropic/claude-opus-5-5"}}}))
     (fs/create-dirs (fs/parent agent))
-    (spit (fs/file agent) "x")
-    (fs/set-last-modified-time agent (java.nio.file.attribute.FileTime/fromMillis
-                                      (+ 1000 (.toMillis (fs/last-modified-time tiers)))))
+    (spit (fs/file agent) (str "---\n" core/tier-agent-marker "\nmodel: opus\n---\n"))
     home))
 
 (defn- hook-context-in
@@ -239,7 +238,8 @@
         (let [all (str/join "\n" (map #(core-context cc %) tier-prompts))]
           (doseq [s ["subagent type aib-strong" "general full-tool subagent with model opus"
                      "is not a tier, and claude-code takes only" "from default" "from #=review"
-                     "Tier agents missing or older than tiers.json on claude-code: aib-cheap."]]
+                     "Tier agents missing or out of date on claude-code: aib-cheap."
+                     "(from #=code; @claude-opus-5-5 is not a tier" "Stage 2 (Review) runs at most 2 times"]]
             (is (str/includes? all s) s)))
         (is (str/includes? (core-context eca "#:a:Review,@cheap") "tier cheap from @cheap is not mapped for eca")))
       (finally (fs/delete-tree home)))))

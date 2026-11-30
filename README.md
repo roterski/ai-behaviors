@@ -320,7 +320,7 @@ Say how strong a subagent's model should be, per agent or stage, and let each ha
 #>Test,@cheap>Review>Code,@opus
 ```
 
-A tier is a name you define in `~/.config/ai-behaviors/tiers.json` (under `$XDG_CONFIG_HOME` when set), strongest first, with each harness's model for it:
+A tier is a name you define in `~/.config/ai-behaviors/tiers.json` (under `$XDG_CONFIG_HOME` when set), strongest first, with each harness's model for it. Names use behavior-name characters (`a-z`, `A-Z`, `0-9`, `_`, `-`), since they become agent and file names:
 
 ```json
 {"tiers": ["strong", "cheap"],
@@ -338,17 +338,18 @@ A subagent's model comes from the first of:
 
 | Source | Example | |
 |---|---|---|
-| `@x` in its tag list | `#:a:Review,@cheap`, `#>Code,@strong` | A tier name, else an exact model. One per agent or stage; on a `#::` merge it's ignored, with a warning |
+| `@x` in its tag list | `#:a:Review,@cheap`, `#>Code,@strong` | A tier name, else an exact model. An exact model the harness can't take falls through to the rows below, and the report says so. One per agent or stage; on a `#::` merge it's ignored, with a warning |
 | The strongest `tier` file among its tags | `behaviors/=code/tier` holds `strong` | `=code`, `=review`, `=debug`, `=refactor` and `=test` ship as `strong`. Override per project or user like any behavior file |
 | `"default"` in `tiers.json` | `"default": "cheap"` | |
 | Nothing | | The harness picks, as before |
 
 With a tier or `@x` in play, the hook adds a `<spawn>` section to the `<subagents>` or `<pipeline>` block: which agent type or model each spawn uses, and a line for the main agent to report, such as `a → strong → opus (from #=review)`. Without one, the block is unchanged. Without `tiers.json`, `tier` files and `"default"` do nothing; an `@x` still resolves as an exact model.
 
-- **Each harness takes what it can.** A tier mapped for the harness spawns `aib-<tier>`. An exact model works on Claude Code only, and only as `sonnet`, `opus`, `haiku` or `fable`: opencode has no per-spawn model, and whether ECA does is untested. Anything else is spawned with no model override, and the report says why (`a → inherited (tier cheap from @cheap is not mapped for eca)`).
-- **Stale agents are flagged.** When a tier's agent file is missing or older than `tiers.json`, the `<spawn>` section asks the main agent to tell you to run `./tiers-sync`. The hook never writes files.
+- **Each harness takes what it can.** A tier mapped for the harness spawns `aib-<tier>`. An exact model works on Claude Code only, and only as `sonnet`, `opus`, `haiku` or `fable`: opencode has no per-spawn model, and whether ECA does is untested. An exact model the harness can't take gives way to the `tier` file or default (`a → strong → opus (from #=code; @claude-opus-5-5 is not a tier, and claude-code takes only sonnet, opus, haiku, fable)`). Anything else is spawned with no model override, and the report says why (`a → inherited (tier cheap from @cheap is not mapped for eca)`).
+- **Stale agents are flagged.** When a tier's agent file is missing, lacks `./tiers-sync`'s marker, or names another model than `tiers.json` maps for that harness, the `<spawn>` section asks the main agent to tell you to run `./tiers-sync`. The hook never writes files.
 - **`./tiers-sync --check`** names newer models for ids that pin a version, from `opencode models` or models.dev; aliases (`opus`, any `…-latest`) count as current. It exits 1 when one is stale.
 - **Your own agent files are safe.** `./tiers-sync` only touches files carrying its marker line; it removes its own files for tiers you unmap.
+- **The Clojure API needs a host.** `api/context` renders `<spawn>` only with `:host` (`"claude-code"`, `"eca"`, `"opencode"`); `ai-behaviors.session` requires it as `--host`, which the opencode plugin passes.
 - **The main agent relays.** As with subagents, nothing but the model makes it use the agent type it was given; the report lines make a miss visible.
 
 ### Methodology composition
