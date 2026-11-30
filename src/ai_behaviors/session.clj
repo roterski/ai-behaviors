@@ -5,16 +5,20 @@
   namespace knows nothing about any particular harness.
 
     echo '{\"prompt\":\"fix it #Frame\",\"session_id\":\"s1\",\"cwd\":\"/repo\"}' \\
-      | bb -cp src -m ai-behaviors.session ~/.local/state/my-harness/behaviors
+      | bb -cp src -m ai-behaviors.session ~/.local/state/my-harness/behaviors --host opencode
 
   Contract of `-main`:
+    args    <state-dir> --host NAME; NAME is the harness model tiers render
+            for (see ai-behaviors.core/resolve-spawn). Missing or extra
+            args: usage on stderr, exit 1.
     stdin   JSON {prompt, session_id, cwd}; each a string, or absent
     exit 0  stdout is the marked text to inject before the prompt; empty means none
     exit 1  the prompt must not be sent; stderr holds a one-line reason
 
   Semantics follow the Claude Code hook: a prompt with hashtags replaces the
   session's active set, one without them gets a reminder of it, #CLEAR drops
-  it and #EXPLAIN explains a set without activating it.
+  it and #EXPLAIN explains a set without activating it. #:, #:: and #> tokens
+  add their one-shot <subagents> or <pipeline> block, as in the hook.
 
   The injected text is wrapped in <ai-behaviors>…</ai-behaviors>, and such
   blocks are skipped when the prompt is parsed. A harness that shows the
@@ -51,25 +55,37 @@
   [prompt]
   (str/replace (or prompt "") injection-block ""))
 
+(defn- join-injections
+  "Non-blank `parts` joined by a newline, as the hook joins its main text and
+  its <subagents> or <pipeline> block; nil when none."
+  [& parts]
+  (some->> (remove str/blank? parts) seq (str/join "\n")))
+
 (defn- respond-unmarked
   "`respond`, before marking: the injection is plain text, and a broken
-  behavior set throws."
+  behavior set throws.
+
+  A #:, #:: or #> token adds its one-shot block after whatever the hashtags
+  inject, and never enters the stored set."
   [ctx active prompt]
   (let [tags (core/parse-hashtags prompt)
-        keep-active {:inject (core/reminder-context ctx active) :active active}]
+        orchestration (core/orchestration-context ctx prompt)
+        block (:text orchestration)
+        keep-active {:inject (join-injections (core/reminder-context ctx active) block)
+                     :active active}]
     (cond
       (empty? tags)
       keep-active
 
       (some #{"#CLEAR"} tags)
-      (if (next tags)
+      (if (or (next tags) orchestration)
         {:refuse clear-conflict}
         {:inject nil :active []})
 
       (some #{"#EXPLAIN"} tags)
       (let [explained (or (seq (remove #{"#EXPLAIN"} tags)) (seq active))]
-        (if explained
-          {:inject (core/explain-context ctx (vec explained)) :active active}
+        (if (or explained block)
+          {:inject (core/explain-context ctx (vec explained) orchestration) :active active}
           {:refuse nothing-to-explain}))
 
       :else
@@ -77,7 +93,8 @@
         (if (empty? (:leaves expansion))
           ;; Every hashtag unknown: keep the set rather than wipe it.
           keep-active
-          {:inject (core/injection-context ctx expansion) :active (:leaves expansion)})))))
+          {:inject (join-injections (core/injection-context ctx expansion) block)
+           :active (:leaves expansion)})))))
 
 (defn respond
   "What to do with `prompt` while `active` (a vector of leaf tags, possibly
@@ -157,15 +174,26 @@
        (when-let [line (some-> (ex-message e) str/split-lines first)]
          (str ": " line))))
 
-(defn -main
-  "See the namespace docstring for the contract."
-  [& [state-dir]]
-  (when (str/blank? state-dir)
-    (refuse! "usage: ai-behaviors.session <state-dir>  (request JSON on stdin)"))
+(def ^:private usage
+  "usage: ai-behaviors.session <state-dir> --host NAME  (request JSON on stdin)")
+
+(defn parse-args
+  "[state-dir \"--host\" host] -> {:state-dir … :host …}, or {:error usage}.
+  The host is required: it names the harness model tiers map to (opencode)."
+  [args]
+  (let [[state-dir flag host & more] args]
+    (if (and (not (str/blank? state-dir)) (= "--host" flag) (not (str/blank? host)) (empty? more))
+      {:state-dir state-dir :host host}
+      {:error usage})))
+
+(defn- handle-request!
+  "Read the request on stdin, take the turn, print the injection or refuse."
+  [state-dir host]
   (let [request (try (json/parse-string (slurp *in*) true)
                      (catch Exception e (refuse! (str "Invalid request JSON: " (ex-message e)))))
         _ (some-> (request-error request) refuse!)
-        result (try (turn! (api/context (cond-> {} (:cwd request) (assoc :cwd (:cwd request))))
+        result (try (turn! (api/context (cond-> {:host host}
+                                            (:cwd request) (assoc :cwd (:cwd request))))
                            state-dir request)
                     (catch clojure.lang.ExceptionInfo e {:refuse (ex-message e)})
                     ;; Disk full, an unwritable state dir, a session id too long
@@ -176,3 +204,10 @@
       (when-let [text (:inject result)]
         (print text)
         (flush)))))
+
+(defn -main
+  "See the namespace docstring for the contract."
+  [& args]
+  (let [{:keys [state-dir host error]} (parse-args args)]
+    (when error (refuse! error))
+    (handle-request! state-dir host)))

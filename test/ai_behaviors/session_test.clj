@@ -101,7 +101,7 @@
                              :out :string :err :string :continue true
                              :extra-env {"HOME" (str home)
                                          "XDG_CONFIG_HOME" (str (fs/path home ".config"))}}
-                            "bb" "-cp" (str (fs/path repo-dir "src")) "-m" "ai-behaviors.session" state-dir)
+                            "bb" "-cp" (str (fs/path repo-dir "src")) "-m" "ai-behaviors.session" state-dir "--host" "opencode")
                    [:exit :out :err])
       (finally (fs/delete-tree home)))))
 
@@ -285,3 +285,43 @@
           (doseq [[k sample] marker-samples]
             (testing (name k)
               (is (= (session/strip-injections sample) (get js k))))))))))
+
+;; --- Model tiers ---------------------------------------------------------------
+
+(deftest parse-args-test
+  (is (= {:state-dir "s" :host "opencode"} (session/parse-args ["s" "--host" "opencode"])))
+  (doseq [bad [[] [""] ["s"] ["s" "--host"] ["s" "--host" ""] ["s" "--hots" "x"] ["s" "--host" "a" "b"]]]
+    (is (:error (session/parse-args bad)) (pr-str bad))))
+
+(defn- run-main-args
+  "Exit code, stdout and stderr of `-main` with `args`, fed `request`, in `home`."
+  [home args request]
+  (select-keys (apply p/shell {:in (json/generate-string request)
+                               :out :string :err :string :continue true
+                               :extra-env {"HOME" (str home)
+                                           "XDG_CONFIG_HOME" (str (fs/path home ".config"))}}
+                      "bb" "-cp" (str (fs/path repo-dir "src")) "-m" "ai-behaviors.session" args)
+               [:exit :out :err]))
+
+(deftest host-test
+  (let [home (fs/create-temp-dir)
+        state-dir (str (fs/path home "state"))
+        tiers (fs/path home ".config" "ai-behaviors" "tiers.json")
+        req (fn [prompt] {:prompt prompt :session_id "h1" :cwd repo-dir})]
+    (try
+      (fs/create-dirs (fs/parent tiers))
+      (spit (fs/file tiers) "{\"tiers\":[\"strong\"],\"hosts\":{\"opencode\":{\"strong\":\"x/y\"}}}")
+      (testing "--host opencode renders opencode's targets"
+        (let [{:keys [exit out]} (run-main-args home [state-dir "--host" "opencode"] (req "#:a:Code #:b:deep,@opus"))]
+          (is (zero? exit))
+          (is (str/includes? out "- a: subagent type aib-strong; report: a → strong → x/y (from #=code)"))
+          (is (str/includes? out "(@opus is not a tier, and opencode can't set a model per spawn)"))))
+      (testing "an exact model opencode can't take falls back to the tier file"
+        (let [{:keys [out]} (run-main-args home [state-dir "--host" "opencode"] (req "#:a:Code,@opus"))]
+          (is (str/includes? out "- a: subagent type aib-strong; report: a → strong → x/y (from #=code; @opus is not a tier, and opencode can't set a model per spawn)"))))
+      (testing "no or a bad --host is a usage error, whatever the prompt"
+        (doseq [args [[state-dir] [state-dir "--host"]]]
+          (let [{:keys [exit err]} (run-main-args home args (req "#Frame"))]
+            (is (= 1 exit) (pr-str args))
+            (is (str/includes? err "--host NAME") (pr-str args)))))
+      (finally (fs/delete-tree home)))))
