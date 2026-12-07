@@ -1571,6 +1571,17 @@ assert_empty "$OUT" && \
   assert_eq "$(cat "$TEST_HOME/.claude/behaviors-state/test-session")" "$BEFORE" && pass
 reset_state
 
+run_test "task_notification_after_leading_newlines_and_tabs_is_left_alone"
+OUT=$(invoke $'\r\n\t <task-notification> #Refactor')
+assert_empty "$OUT" && pass
+
+run_test "task_notification_tag_elsewhere_is_a_normal_prompt"
+OUT=$(invoke "see <task-notification> #Refactor" | context_of)
+OUT2=$(invoke "<task-notification-x> #Refactor" | context_of)
+assert_contains "$OUT" "# #=refactor" && \
+  assert_contains "$OUT2" "# #=refactor" && pass
+reset_state
+
 # === Summary ===
 
 echo ""

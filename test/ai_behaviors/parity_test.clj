@@ -56,7 +56,15 @@
    "#:a:challenge #:b:steel-man #:c:deep #::a+b:diff #::b+c:all"
    "#:a:challenge #:b:steel-man #:c:deep #::a+b:diff #::c+b:deep #::b+c:zz"
    "#>Code #:x:nope" "#>Code #:x:deep,nope #::y+z:all"
-   "#EXPLAIN #>Code #:edges:boundary" "#EXPLAIN #:a:challenge #:b:deep #::a:all"])
+   "#EXPLAIN #>Code #:edges:boundary" "#EXPLAIN #:a:challenge #:b:deep #::a:all"
+   ;; on call, edges: overlapping, reordered, single-member and repeated-name groups,
+   ;; a tagless member taking its tagged co-member down, a staged agent in an on-call group
+   "#:a:challenge #:b:deep #:c:boundary #::a+b:diff #::c+a:all #::b+c:diff"
+   "#:a:challenge #:b:deep #::a+b:diff #::b+a:all" "#:a:challenge #:b:deep #::a:diff #::b+b:all #::b:diff"
+   "#:a:challenge #:b:deep #::a:all #::b+c:all" "#>Code>r1 #:r1:challenge #:r2:deep #::r1+r2:diff"
+   "#>Code>r1+r2 #:r1:challenge #:r2:deep #::r2+r1:diff #::r1+r2:all"
+   "#>Code #:z9:deep #:a1:deep #:m5:deep #:a1:challenge" "#>Code\n#:x:deep\n#::y+z:diff"
+   "#>Code #:x:deep https://x.com#:y:deep"])
 
 (defn- on-call?
   "Does `prompt` put an agent or group on call? The ECA hook keeps ignoring
