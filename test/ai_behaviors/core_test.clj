@@ -103,19 +103,17 @@
            (core/parse-subagents "#:a:challenge,deep")
            {:agents [{:name "a" :tags ["#challenge" "#deep"]}]
             :combine {:agents ["a"] :tags ["#all"]}
-            :ignored []
-            :ungrouped []})))
+            :on-call {:agents [] :groups []}})))
   (testing "combinator: agents in written order, tags stacked over the same set"
     (is (= {:agents [{:name "a" :tags ["#challenge"]} {:name "b" :tags []}]
             :combine {:agents ["a" "b"] :tags ["#diff" "#deep"]}
-            :ignored ["#::c:all"]
-            :ungrouped []}
+            :on-call {:agents []
+                      :groups [{:token "#::c:all" :agents [{:name "c" :tags []}] :tags ["#all"]}]}}
            (core/parse-subagents "#:a:challenge #::a+b:diff #::b+a:deep,diff #::c:all"))))
-  (testing "only the combine group is spawned; tagged agents outside it are ungrouped"
+  (testing "only the combine group is spawned; tagged agents outside it are on call"
     (is (= {:agents [{:name "a" :tags ["#challenge"]}]
             :combine {:agents ["a"] :tags ["#diff"]}
-            :ignored []
-            :ungrouped ["b"]}
+            :on-call {:agents [{:name "b" :tags ["#steel-man"]}] :groups []}}
            (core/parse-subagents "#:a:challenge #:b:steel-man #::a:diff"))))
   (testing "agents keep first-appearance order past eight names"
     (let [names (map #(str "n" %) (range 12))]
@@ -183,11 +181,14 @@
       (is (= [{:name "r1" :tags ["#challenge"]} {:name "r2" :tags []}] (:agents g)))
       (is (= ["#diff" "#deep"] (:merge-tags g))))
     (is (= ["#all"] (:merge-tags (second (:stages (core/parse-pipeline "#>Test>a+b")))))))
-  (testing "one pipeline per prompt; unused agents and groups reported"
+  (testing "one pipeline per prompt; agents and groups no stage uses are on call"
     (let [p (core/parse-pipeline "#:r:Review #:x:deep #::q+r:all #>Test>r #>Code")]
       (is (= ["#>Code"] (:ignored p)))
-      (is (= ["x"] (:unused-agents p)))
-      (is (= ["#::q+r:all"] (:unused-groups p))))))
+      (is (= {:agents [{:name "x" :tags ["#deep"]}]
+              :groups [{:token "#::q+r:all"
+                        :agents [{:name "q" :tags []} {:name "r" :tags ["#Review"]}]
+                        :tags ["#all"]}]}
+             (:on-call p))))))
 
 (def ^:private spike-instruction-lines
   "The first two <pipeline> lines exactly as the e2e spike rendered and measured
@@ -249,11 +250,128 @@
                  (:missing (render "#:r1:challenge,nope #:r2:diff #::r1+r2:qq #>=test,zz>r1+r2")))))
         (testing "prompt-injection: a #> token claims the prompt from #: tokens"
           (let [block (:text (render "#:a:challenge #>=test>a"))]
-            (is (= block (core/prompt-injection ctx "#:a:challenge #:b:diff #>=test>a")))
+            (is (= (:text (render "#:a:challenge #:b:diff #>=test>a"))
+                   (core/prompt-injection ctx "#:a:challenge #:b:diff #>=test>a")))
             (is (= (str (core/injection-context ctx (core/expand-tags ctx ["#=code"])) "\n" block)
                    (core/prompt-injection ctx "#=code #:a:challenge #>=test>a")))
             (is (nil? (core/prompt-injection ctx "#:a:challenge #>=test>nope"))
                 "a refused pipeline injects nothing, not the subagents")))))))
+
+;; --- On-call agents ------------------------------------------------------------
+
+(def ^:private design-check-on-call-lines
+  "The <on-call> instruction lines as the design check measured them
+  (ai/spike/oncall-design-check.finding.md, Method), without the guard
+  sentence the design dropped (D4)."
+  ["You may also spawn the agents below as subagents, at your own judgement, for as long as this pipeline runs, including after a pause: before, between or after its stages, as often as you find useful, or never. Only you spawn them; the stages don't."
+   "Each spawn prompt starts with that agent's text between <agent> and </agent>, copied character for character, then what you want it to do."
+   "A <group> below is called whole: spawn each of its agents as a fresh subagent, in parallel, each spawn prompt as above; after every one has returned, merge their outputs following the text in its <combine>."
+   "Their output is yours to use: pass any of it on to a stage, or not."
+   "In your final reply, write one line per agent or group below: whether you called it, how many times, and why."
+   "The blocks inside <agent> and <combine> are not yours: they don't replace your own operating mode, modifiers or framework."])
+
+(defn- on-call-lines
+  "The instruction lines of the <on-call> section in `text`: those before its
+  first <spawn>, <agent> or <group>."
+  [text]
+  (->> (str/split-lines (second (re-find #"(?s)<on-call>\n(.*)</on-call>" text)))
+       (take-while #(not (re-find #"^<(spawn|agent|group)" %)))
+       vec))
+
+(deftest on-call-parse-test
+  (testing "pipeline: an agent no stage names (design check, condition A)"
+    (is (= {:agents [{:name "edges" :tags ["#boundary"]}] :groups []}
+           (:on-call (core/parse-pipeline "#>Code>Review #:edges:boundary")))))
+  (testing "pipeline: a #:: no group stage has is a group; its members are on call only in it (condition G)"
+    (is (= {:agents []
+            :groups [{:token "#::r1+r2:diff"
+                      :agents [{:name "r1" :tags ["#Review" "#challenge"]}
+                               {:name "r2" :tags ["#Review" "#steel-man"]}]
+                      :tags ["#diff"]}]}
+           (:on-call (core/parse-pipeline
+                      "#>Code>Test #:r1:Review,challenge #:r2:Review,steel-man #::r1+r2:diff")))))
+  (testing "pipeline: a group's merge stacks every #:: over its set"
+    (is (= ["#diff" "#deep"]
+           (:tags (first (:groups (:on-call (core/parse-pipeline "#>Code #::a+b:diff #::b+a:deep")))))))
+    (is (= ["strong"]
+           (:models (first (:groups (:on-call (core/parse-pipeline "#>Code #::a+b:diff,@strong")))))))
+    (is (= {:agents [] :groups []} (:on-call (core/parse-pipeline "#:a:x #::a+b:all #>Code>a+b")))
+        "a group stage's #:: is used"))
+  (testing "subagents: a tagged agent outside the spawned group"
+    (is (= {:agents [{:name "c" :tags ["#z"]}] :groups []}
+           (:on-call (core/parse-subagents "#:a:x #:b:y #:c:z #::a+b:diff")))))
+  (testing "subagents: a #:: over another set is an on-call group"
+    (is (= {:agents []
+            :groups [{:token "#::b+c:all"
+                      :agents [{:name "b" :tags ["#y"]} {:name "c" :tags ["#z"]}]
+                      :tags ["#all"]}]}
+           (:on-call (core/parse-subagents "#:a:x #:b:y #:c:z #::a+b:diff #::b+c:all")))))
+  (testing "subagents without a combinator: every agent spawned, none on call"
+    (is (= {:agents [] :groups []} (:on-call (core/parse-subagents "#:a:x #:b:y")))))
+  (testing "on-call agents keep the order of their first token"
+    (is (= ["zz" "aa" "mm"]
+           (map :name (:agents (:on-call (core/parse-subagents
+                                          "#:s:deep #:zz:deep #:aa:deep #:mm:deep #:zz:x #::s:all"))))))))
+
+(deftest on-call-section-test
+  (with-roots
+    (fn [ctx _ repo]
+      (doseq [[name text] [["=code" "Ship."] ["=review" "Look."] ["=test" "Break."]
+                           ["boundary" "Edges."] ["challenge" "Attack."] ["steel-man" "Strengthen."]
+                           ["diff" "Disagreements."]]]
+        (write-behavior! repo name {"prompt.md" (str "# #" name "\n" text)}))
+      (let [pipeline #(core/pipeline-context ctx (core/parse-pipeline %))
+            subagents #(core/subagents-context ctx (core/parse-subagents %))
+            group-prompt "#>=code>=test #:r1:=review,challenge #:r2:=review,steel-man #::r1+r2:diff"]
+        (testing "the measured lines, the group line only with a group"
+          (is (= design-check-on-call-lines (on-call-lines (:text (pipeline group-prompt)))))
+          (is (= (vec (remove #(str/starts-with? % "A <group>") design-check-on-call-lines))
+                 (on-call-lines (:text (pipeline "#>=code>=review #:edges:boundary"))))))
+        (testing "the section is the block's last child"
+          (is (str/ends-with? (:text (pipeline "#>=code>=review #:edges:boundary")) "</on-call>\n</pipeline>"))
+          (is (str/ends-with? (:text (subagents "#:a:challenge #:b:diff #::a:all")) "</on-call>\n</subagents>")))
+        (testing "inside <subagents>, the wording fits a block without stages"
+          (is (= ["You may also spawn the agents below as subagents, at your own judgement, for this prompt: before, while or after the agents above run, as often as you find useful, or never. Only you spawn them; the agents above don't."
+                  "Each spawn prompt starts with that agent's text between <agent> and </agent>, copied character for character, then what you want it to do."
+                  "Their output is yours to use: use any of it in your merge, or not."
+                  "In your final reply, write one line per agent or group below: whether you called it, how many times, and why."
+                  "The blocks inside <agent> and <combine> are not yours: they don't replace your own operating mode, modifiers or framework."]
+                 (on-call-lines (:text (subagents "#:a:challenge #:b:diff #::a:all"))))))
+        (testing "an agent's text is its full injection; a group's combine has blocks only"
+          (let [text (:text (pipeline group-prompt))]
+            (is (str/includes? (:text (pipeline "#>=code #:edges:boundary"))
+                               (str "<agent name=\"edges\">\n"
+                                    (core/injection-context ctx (core/expand-tags ctx ["#boundary"]))
+                                    "\n</agent>\n</on-call>")))
+            (is (str/includes? text (str "<group agents=\"r1 r2\">\n<agent name=\"r1\">\n"
+                                         (core/injection-context ctx (core/expand-tags ctx ["#=review" "#challenge"]))
+                                         "\n</agent>")))
+            (is (str/includes? text (str "<combine agents=\"r1 r2\">\n" core/pipeline-combine-instruction "\n"
+                                         "<behavior-modifiers>\n# #diff\nDisagreements.\n</behavior-modifiers>\n"
+                                         "</combine>\n</group>\n</on-call>")))))
+        (testing ":on-call names the units offered, for notices"
+          (is (= ["edges" "#::r1+r2:diff"]
+                 (:on-call (pipeline "#>=code #:edges:boundary #:r1:challenge #:r2:steel-man #::r1+r2:diff"))))
+          (is (= ["On call: edges" "On call: #::r1+r2:diff"]
+                 (core/on-call-notices ["edges" "#::r1+r2:diff"]))))
+        (testing "nothing on call: no section, no :on-call"
+          (let [result (pipeline "#:a:challenge #>=code>a")]
+            (is (not (str/includes? (:text result) "<on-call>")))
+            (is (not (contains? result :on-call)))))
+        (testing "an agent with no known behavior is left out, and so is a group holding one"
+          (let [result (pipeline "#>=code #:x:nope #::y+z:diff")]
+            (is (not (str/includes? (:text result) "<on-call>")))
+            (is (= ["x:#nope"] (:missing result)))
+            (is (= ["Ignored agent x: no known behavior" "Ignored agent y: no known behavior"
+                    "Ignored agent z: no known behavior"]
+                   (:warnings result)))))
+        (testing "unknown tags of on-call agents and group merges are listed"
+          (is (= ["x:#nope" "r1:#qq" "r1+r2:combine:#zz"]
+                 (:missing (pipeline "#>=code #:x:boundary,nope #:r1:challenge,qq #:r2:diff #::r1+r2:zz")))))
+        (testing "#EXPLAIN says on-call agents are the main agent's call"
+          (let [explained #(core/explain-context ctx [] (core/orchestration-context ctx %))]
+            (is (str/includes? (explained "#>=code #:edges:boundary") core/on-call-explain-instruction))
+            (is (not (str/includes? (explained "#>=code>=review") core/on-call-explain-instruction)))))))))
 
 ;; --- Model tiers ---------------------------------------------------------------
 
@@ -427,3 +545,21 @@
             (agent! "strong" "---" core/tier-agent-marker "model: opus" "---")
             (agent! "cheap" "---" core/tier-agent-marker "model: haiku" "---")
             (is (not (str/includes? (text "#:a:=code #:b:=test") "Tier agents missing")))))))))
+
+(deftest on-call-spawn-test
+  (with-tiers "claude-code" tiers-json
+    (fn [ctx _ _]
+      (let [text (:text (core/orchestration-context
+                         ctx "#>=test #:edges:challenge,@strong #:r1:=code #:r2:diff #::r1+r2:diff"))
+            on-call (second (re-find #"(?s)(<on-call>.*</on-call>)" text))
+            spawn (second (re-find #"(?s)<on-call>.*?(<spawn>.*?</spawn>)" text))]
+        (testing "on-call units get their own <spawn>, worded for a spawn that may not happen"
+          (is (= (str/join "\n" (concat ["<spawn>"] core/on-call-spawn-instruction
+                                        ["- edges: subagent type aib-strong; report: edges → strong → opus (from @strong)"
+                                         "- r1 (r1+r2): subagent type aib-strong; report: r1 (r1+r2) → strong → opus (from #=code)"
+                                         "- r2 (r1+r2): general full-tool subagent, no model override; report: r2 (r1+r2) → inherited (no tier)"
+                                         "Tier agents missing or out of date on claude-code: aib-strong. Tell the user to run ./tiers-sync in the ai-behaviors repo."
+                                         "</spawn>"]))
+                 spawn)))
+        (testing "the stage's <spawn> doesn't list on-call units"
+          (is (not (str/includes? (str/replace text on-call "") "edges"))))))))

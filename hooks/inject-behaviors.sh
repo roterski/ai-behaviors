@@ -10,6 +10,12 @@ if [ -z "$PROMPT" ]; then
   exit 0
 fi
 
+# A background subagent's result comes back as a prompt of its own. The
+# hashtags it quotes are the subagent's, not the user's: leave it alone.
+case "${PROMPT#"${PROMPT%%[![:space:]]*}"}" in
+  "<task-notification>"*) exit 0 ;;
+esac
+
 # Resolve symlink to find the repo (portable, no readlink -f)
 SCRIPT_PATH="${BASH_SOURCE[0]}"
 while [ -L "$SCRIPT_PATH" ]; do
@@ -276,7 +282,8 @@ The above operating-mode, behavior-modifiers, and framework apply to all respons
 # --- Subagents ----------------------------------------------------------------
 # #:NAME:TAGS gives subagent NAME its own tags; #::A+B:TAGS merges A's and B's
 # outputs under TAGS. TAGS is a comma list. One-shot: never part of HASHTAGS,
-# never written to state. Mirrors parse-subagents and subagents-context in
+# never written to state. Agents and #:: sets the combine group leaves out are
+# on call (see build_on_call). Mirrors parse-subagents and subagents-context in
 # ai-behaviors.core.
 SUBAGENTS_INSTRUCTION="For this prompt only: spawn each agent below as a subagent, in parallel, with this prompt's task. A later prompt spawns agents only through its own #: tokens.
 Each spawn prompt starts with that agent's text between <agent> and </agent>, copied character for character, then the task.
@@ -288,6 +295,23 @@ SUBAGENTS_EXPLAIN_INSTRUCTION="If an <explain-subagents> section is present, als
 
 # challenge,,deep -> one #tag per line
 comma_tags() { tr ',' '\n' <<< "$1" | grep -v '^$' | sed 's/^/#/' || true; }
+
+# #:: tokens ($1, one per line) as one line per agent set, in order of the
+# set's first token: "<set key>|<first token>|<names, +-joined>|<tags>", with
+# the tags of every token over the set. Mirrors combinator-groups in core.
+combinator_groups() {
+  local tok body names
+  while IFS= read -r tok; do
+    [ -z "$tok" ] && continue
+    body="${tok#\#::}"
+    names=$(group_names "${body%%:*}")
+    printf '%s|%s|%s|%s\n' "$(group_set_key "$names")" "$tok" \
+      "$(tr '\n' '+' <<< "$names" | sed 's/+$//')" "$(comma_tags "${body#*:}" | tr '\n' ' ')"
+  done <<< "$1" | awk -F'|' '
+    !($1 in at) { at[$1] = ++n; key[n] = $1; tok[n] = $2; names[n] = $3 }
+    { tags[at[$1]] = tags[at[$1]] $4 }
+    END { for (i = 1; i <= n; i++) print key[i] "|" tok[i] "|" names[i] "|" tags[i] }'
+}
 
 # Expand $1 (space-separated tags) on its own, in a fresh custom dir under
 # $_SUB_DIR. Sets BLOCKS_TEXT; leaves EXPAND_MISSING for the caller.
@@ -326,6 +350,7 @@ parse_agent_tokens() {
 build_subagents() {
   local combine_tokens tok body name tags names key t
   local combine_agents="" combine_key="" combine_tags="" all_names block agent_sections spawn
+  local on_call_groups grouped spawned="" on_call_agents=""
   combine_tokens=$(grep -oE '(^|[[:space:]])#::[a-zA-Z0-9_-]+(\+[a-zA-Z0-9_-]+)*:(,|@[a-zA-Z0-9_~/.-]*[a-zA-Z0-9_]|[=a-zA-Z0-9_-])+' <<< "$PROMPT" | sed 's/^[[:space:]]//') || true
   parse_agent_tokens
   if [ -z "$AGENT_NAMES$combine_tokens" ]; then
@@ -333,7 +358,7 @@ build_subagents() {
   fi
   ORCHESTRATION_KIND="subagents"
   # One combine group: the first combinator fixes the agent set; later ones over
-  # the same set add tags, ones over another set are ignored.
+  # the same set add tags, ones over another set are on-call groups.
   while IFS= read -r tok; do
     [ -z "$tok" ] && continue
     body="${tok#\#::}"
@@ -343,7 +368,6 @@ build_subagents() {
       combine_key="$key"
       combine_agents="$names"
     elif [ "$key" != "$combine_key" ]; then
-      echo "Ignored $tok: one combine group per prompt" >&2
       continue
     fi
     combine_tags+="$(comma_tags "${body#*:}")"$'\n'
@@ -353,14 +377,18 @@ build_subagents() {
     combine_agents="$all_names"
     combine_tags="#all"
   fi
-  # Only the combine group is spawned; a tagged agent outside it is reported.
-  all_names=$(printf '%s\n' "$all_names" | while IFS= read -r name; do
+  # Only the combine group is spawned. A tagged agent outside every group is on
+  # call; one in an on-call group is on call only as part of it.
+  on_call_groups=$(combinator_groups "$combine_tokens" | tail -n +2)
+  grouped=$(cut -d'|' -f3 <<< "$on_call_groups" | tr '+' '\n')
+  while IFS= read -r name; do
     if grep -qxF -- "$name" <<< "$combine_agents"; then
-      echo "$name"
-    else
-      echo "Ignored agent $name: not in the combine group" >&2
+      spawned+="$name"$'\n'
+    elif ! grep -qxF -- "$name" <<< "$grouped"; then
+      on_call_agents+="$name"$'\n'
     fi
-  done)
+  done <<< "$all_names"
+  all_names=$(grep '.' <<< "$spawned" || true)
 
   _SUB_DIR=$(mktemp -d)
   trap 'rm -rf "$_SUB_DIR"' EXIT
@@ -393,7 +421,10 @@ build_subagents() {
   if [ -n "$BLOCKS_TEXT" ]; then
     block+=$'\n'"$BLOCKS_TEXT"
   fi
-  block+=$'\n'"</combine>"$'\n'"</subagents>"
+  block+=$'\n'"</combine>"
+  build_on_call subagents "$on_call_agents" "$on_call_groups"
+  [ -n "$ON_CALL_SECTION" ] && block+=$'\n'"$ON_CALL_SECTION"
+  block+=$'\n'"</subagents>"
   ORCHESTRATION_BLOCK="$block"
   EXPAND_LEAF_TAGS=""
   EXPAND_MISSING=""
@@ -406,8 +437,8 @@ build_subagents() {
 # #>A>B>C*N runs stages A, B and C in order, each a fresh subagent fed the
 # previous stage's output; *N loops. A stage is a #: agent name, an a+b group,
 # or a comma list of tags. One-shot, like the subagent tokens; with a #> token,
-# #: and #:: tokens only define its stages. Mirrors parse-pipeline and
-# pipeline-context in ai-behaviors.core.
+# #: and #:: tokens define its stages, and those it doesn't use are on call.
+# Mirrors parse-pipeline and pipeline-context in ai-behaviors.core.
 PIPELINE_INSTRUCTION="For this prompt only: run the stages below in order, each as a fresh subagent, one at a time: start a stage only after the previous one has returned. A later prompt runs a pipeline only through its own #> token.
 Each spawn prompt starts with that stage's text between <stage> and </stage>, copied character for character, then this prompt's task, then the previous stage's full output under \"Previous stage output:\", copied character for character, never a summary. Wait for each subagent's full result before going on."
 PIPELINE_GROUP_INSTRUCTION="A group stage spawns each of its agents as a fresh subagent, in parallel; each spawn prompt starts with that agent's text between <agent> and </agent>, copied character for character, then this prompt's task, then the previous stage's full output under \"Previous stage output:\", copied character for character, never a summary. After every agent has returned, merge their outputs following the text in <combine>; that merge is the stage's output."
@@ -430,8 +461,8 @@ build_pipeline() {
   local tokens token body specs digits cap="" spec label n=0 name names key tags t tok
   local combine_tokens combinators=""
   local used_names="" used_keys="" sections="" has_group="" checker="" empty_unit="" problem=""
-  local section merge loop_line decision_line stage_ref block units="" unit spawn
-  local u_name u_typed u_leaves u_models
+  local section merge loop_line decision_line stage_ref block units="" unit spawn line
+  local u_name u_typed u_leaves u_models on_call_agents="" on_call_groups="" grouped
   tokens=$(grep -oE '(^|[[:space:]])#>(,|\+|>|@[a-zA-Z0-9_~/.-]*[a-zA-Z0-9_]|[=a-zA-Z0-9_-])+(\*[0-9]*)?' <<< "$PROMPT" | sed 's/^[[:space:]]//') || true
   [ -n "$tokens" ] || return 0
   ORCHESTRATION_KIND="pipeline"
@@ -523,14 +554,17 @@ build_pipeline() {
     sections+=$'\n'"$section"$'\n'"</stage>"
   done < <(tr '>' '\n' <<< "$specs")
 
+  # A #:: set no group stage has is an on-call group; a #: agent no stage names
+  # and no on-call group holds is on call.
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    grep -qxF -- "${line%%|*}" <<< "$used_keys" || on_call_groups+="$line"$'\n'
+  done < <(combinator_groups "$combine_tokens")
+  grouped=$(cut -d'|' -f3 <<< "$on_call_groups" | tr '+' '\n')
   while IFS= read -r name; do
     [ -z "$name" ] && continue
-    grep -qxF -- "$name" <<< "$used_names" || echo "Ignored agent $name: not in the pipeline" >&2
+    grep -qxF -- "$name" <<< "$used_names" || grep -qxF -- "$name" <<< "$grouped" || on_call_agents+="$name"$'\n'
   done <<< "$AGENT_NAMES"
-  while IFS='|' read -r key tok tags; do
-    [ -z "$tok" ] && continue
-    grep -qxF -- "$key" <<< "$used_keys" || echo "Ignored $tok: not in the pipeline" >&2
-  done <<< "$combinators"
 
   if [ -n "$cap" ] && { [ "$cap" -lt 1 ] || [ "$cap" -gt "$PIPELINE_MAX_CAP" ]; }; then
     problem="*N needs N from 1 to $PIPELINE_MAX_CAP"
@@ -562,12 +596,15 @@ build_pipeline() {
       resolve_spawn "$u_name" "$u_typed" "$u_leaves" "$u_models"
     done <<< "$units"
     spawn=$(spawn_section)
+    build_on_call pipeline "$on_call_agents" "$on_call_groups"
     block="<pipeline>"$'\n'"$PIPELINE_INSTRUCTION"
     [ -n "$has_group" ] && block+=$'\n'"$PIPELINE_GROUP_INSTRUCTION"
     [ -n "$loop_line" ] && block+=$'\n'"$loop_line"
     block+=$'\n'"$decision_line"$'\n'"$PIPELINE_OWNERSHIP_INSTRUCTION"
     [ -n "$spawn" ] && block+=$'\n'"$spawn"
-    block+="$sections"$'\n'"</pipeline>"
+    block+="$sections"
+    [ -n "$ON_CALL_SECTION" ] && block+=$'\n'"$ON_CALL_SECTION"
+    block+=$'\n'"</pipeline>"
     ORCHESTRATION_BLOCK="$block"
   fi
   EXPAND_LEAF_TAGS=""
@@ -575,6 +612,99 @@ build_pipeline() {
   _MODE_SEEN=0
   _CUSTOM_DIR=""
   CATALOG_INJECTED=""
+}
+
+# --- On-call section -----------------------------------------------------------
+# Agents and groups a prompt defines but its block doesn't spawn are on call:
+# the main agent may spawn them at its own judgement. The section is the
+# block's last child. Mirrors on-call-section in ai-behaviors.core.
+ON_CALL_AGENT_LINE="Each spawn prompt starts with that agent's text between <agent> and </agent>, copied character for character, then what you want it to do."
+ON_CALL_GROUP_LINE="A <group> below is called whole: spawn each of its agents as a fresh subagent, in parallel, each spawn prompt as above; after every one has returned, merge their outputs following the text in its <combine>."
+ON_CALL_REPORT_LINE="In your final reply, write one line per agent or group below: whether you called it, how many times, and why."
+ON_CALL_OWNERSHIP_LINE="The blocks inside <agent> and <combine> are not yours: they don't replace your own operating mode, modifiers or framework."
+ON_CALL_EXPLAIN_INSTRUCTION="If that section holds an <on-call> section, also explain which agents and groups are on call: the main agent spawns them only at its own judgement, and reports whether it did."
+
+# Sets ON_CALL_SECTION (empty when nothing is left on call) for on-call agents
+# $2 (one name per line) and groups $3 (combinator_groups lines) inside a $1
+# block (subagents or pipeline), and adds each unit it offers to
+# ON_CALL_UNITS. An agent with no known behavior, or a group holding one, is
+# left out with a warning. Needs _SUB_DIR.
+build_on_call() {
+  local kind="$1" agents="$2" groups="$3"
+  local name tags t key tok names merge label ok sections="" has_group="" empty="" first spawn
+  ON_CALL_SECTION=""
+  tiers_begin
+  while IFS= read -r name; do
+    [ -z "$name" ] && continue
+    split_model_refs "$(awk -v n="$name" '$1 == n { print $2 }' <<< "$AGENT_PAIRS" | tr '\n' ' ')"
+    tags="$SPLIT_TAGS"
+    expand_alone "$tags"
+    for t in $EXPAND_MISSING; do ORCHESTRATION_MISSING+=" $name:$t"; done
+    if [ -z "$EXPAND_LEAF_TAGS" ]; then
+      empty+="$name"$'\n'
+      continue
+    fi
+    resolve_spawn "$name" "$tags" "$EXPAND_LEAF_TAGS" "$SPLIT_MODELS"
+    sections+=$'\n'"<agent name=\"$name\">"$'\n'"$BLOCKS_TEXT"$'\n'"$FRAMEWORK"$'\n'"</agent>"
+    ON_CALL_UNITS+="$name"$'\n'
+  done <<< "$agents"
+  while IFS='|' read -r key tok label merge; do
+    [ -z "$tok" ] && continue
+    names=$(tr '+' '\n' <<< "$label")
+    ok=1
+    while IFS= read -r name; do
+      split_model_refs "$(awk -v n="$name" '$1 == n { print $2 }' <<< "$AGENT_PAIRS" | tr '\n' ' ')"
+      expand_alone "$SPLIT_TAGS"
+      for t in $EXPAND_MISSING; do ORCHESTRATION_MISSING+=" $name:$t"; done
+      if [ -z "$EXPAND_LEAF_TAGS" ]; then
+        empty+="$name"$'\n'
+        ok=""
+      fi
+    done <<< "$names"
+    split_model_refs "$merge"
+    merge="$SPLIT_TAGS"
+    [ -n "$merge" ] || merge="#all"
+    expand_alone "$merge"
+    for t in $EXPAND_MISSING; do ORCHESTRATION_MISSING+=" $label:combine:$t"; done
+    [ -n "$ok" ] || continue
+    if [ -n "$SPLIT_MODELS" ]; then
+      echo "$label:combine: @$(sed 's/ *$//; s/ /, @/g' <<< "$SPLIT_MODELS") ignored; the merge runs in the main agent" >&2
+    fi
+    has_group=1
+    sections+=$'\n'"<group agents=\"$(tr '+' ' ' <<< "$label")\">"
+    while IFS= read -r name; do
+      split_model_refs "$(awk -v n="$name" '$1 == n { print $2 }' <<< "$AGENT_PAIRS" | tr '\n' ' ')"
+      tags="$SPLIT_TAGS"
+      expand_alone "$tags"
+      resolve_spawn "$name ($label)" "$tags" "$EXPAND_LEAF_TAGS" "$SPLIT_MODELS"
+      sections+=$'\n'"<agent name=\"$name\">"$'\n'"$BLOCKS_TEXT"$'\n'"$FRAMEWORK"$'\n'"</agent>"
+    done <<< "$names"
+    expand_alone "$merge"
+    sections+=$'\n'"<combine agents=\"$(tr '+' ' ' <<< "$label")\">"$'\n'"$PIPELINE_COMBINE_INSTRUCTION"
+    [ -n "$BLOCKS_TEXT" ] && sections+=$'\n'"$BLOCKS_TEXT"
+    sections+=$'\n'"</combine>"$'\n'"</group>"
+    ON_CALL_UNITS+="$tok"$'\n'
+  done <<< "$groups"
+  while IFS= read -r name; do
+    [ -n "$name" ] && echo "Ignored agent $name: no known behavior" >&2
+  done < <(grep '.' <<< "$empty" | awk '!seen[$0]++')
+  [ -n "$sections" ] || return 0
+  if [ "$kind" = "pipeline" ]; then
+    first="You may also spawn the agents below as subagents, at your own judgement, for as long as this pipeline runs, including after a pause: before, between or after its stages, as often as you find useful, or never. Only you spawn them; the stages don't."
+  else
+    first="You may also spawn the agents below as subagents, at your own judgement, for this prompt: before, while or after the agents above run, as often as you find useful, or never. Only you spawn them; the agents above don't."
+  fi
+  ON_CALL_SECTION="<on-call>"$'\n'"$first"$'\n'"$ON_CALL_AGENT_LINE"
+  [ -n "$has_group" ] && ON_CALL_SECTION+=$'\n'"$ON_CALL_GROUP_LINE"
+  if [ "$kind" = "pipeline" ]; then
+    ON_CALL_SECTION+=$'\n'"Their output is yours to use: pass any of it on to a stage, or not."
+  else
+    ON_CALL_SECTION+=$'\n'"Their output is yours to use: use any of it in your merge, or not."
+  fi
+  ON_CALL_SECTION+=$'\n'"$ON_CALL_REPORT_LINE"$'\n'"$ON_CALL_OWNERSHIP_LINE"
+  spawn=$(spawn_section "$ON_CALL_SPAWN_INSTRUCTION")
+  [ -n "$spawn" ] && ON_CALL_SECTION+=$'\n'"$spawn"
+  ON_CALL_SECTION+="$sections"$'\n'"</on-call>"
 }
 
 # $1 followed by the <subagents> or <pipeline> block when there is one, as the
@@ -601,9 +731,16 @@ _SUB_DIR=""
 ORCHESTRATION_KIND=""
 ORCHESTRATION_BLOCK=""
 ORCHESTRATION_MISSING=""
+ON_CALL_UNITS=""
 build_pipeline
 if [ -z "$ORCHESTRATION_KIND" ]; then
   build_subagents
+fi
+# What the block puts on call, unless the prompt only explains or clears.
+if ! grep -qxE -- '#(EXPLAIN|CLEAR)' <<< "$HASHTAGS"; then
+  while IFS= read -r unit; do
+    [ -n "$unit" ] && echo "On call: $unit" >&2
+  done <<< "$ON_CALL_UNITS"
 fi
 if [ -n "$ORCHESTRATION_MISSING" ]; then
   echo "Unknown behaviors:$ORCHESTRATION_MISSING" >&2
@@ -804,6 +941,7 @@ $EXPLAIN_CONTENT
     else
       ORCHESTRATION_EXPLAIN_LINE=$'\n'"$SUBAGENTS_EXPLAIN_INSTRUCTION"
     fi
+    [ -n "$ON_CALL_UNITS" ] && ORCHESTRATION_EXPLAIN_LINE+=$'\n'"$ON_CALL_EXPLAIN_INSTRUCTION"
     if [ -n "$EXPLAIN_BEHAVIORS" ]; then
       EXPLAIN_ORCHESTRATION=$'\n'
     fi

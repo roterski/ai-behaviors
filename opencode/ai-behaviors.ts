@@ -12,6 +12,10 @@
 // bb marks what it injects as <ai-behaviors>…</ai-behaviors> and ignores such
 // blocks when parsing. Text that comes back with a block in it (after /undo)
 // has the old block replaced, not stacked.
+//
+// A subagent's session (one with a parent) is left alone: the subagent gets
+// only what its spawn prompt carries, as on Claude Code, whose hook never sees
+// subagent prompts. Notices bb prints on success ("On call: x") show as a toast.
 
 import type { Plugin } from "@opencode-ai/plugin"
 import { realpathSync } from "node:fs"
@@ -25,7 +29,7 @@ const BB_TIMEOUT_MS = 15_000
 // Same pattern as `injection-block` in src/ai_behaviors/session.clj.
 const INJECTION_BLOCK = /<ai-behaviors>\r?\n[\s\S]*?\r?\n<\/ai-behaviors>(?:\r?\n)*/g
 
-type Injection = { ok: true; text: string } | { ok: false; reason: string }
+type Injection = { ok: true; text: string; notices: string } | { ok: false; reason: string }
 
 type TypedPart = { type: "text"; text: string; synthetic?: boolean }
 
@@ -64,7 +68,7 @@ async function injectionFor(request: { prompt: string; session_id: string; cwd: 
   }
   const [text, err, exitCode] = outcome
   if (exitCode !== 0) return { ok: false, reason: err.trim().split("\n")[0] || `bb exited with ${exitCode}` }
-  return { ok: true, text }
+  return { ok: true, text, notices: err.trim() }
 }
 
 // Installed both globally and per project, opencode loads two copies (it
@@ -79,6 +83,9 @@ export const AiBehaviors: Plugin = async ({ client, directory }) => ({
   "chat.message": async (input, output) => {
     if (handledMessages.has(output)) return
     handledMessages.add(output)
+    // If the lookup fails, go on as for a top-level session.
+    const session = await client.session.get({ path: { id: input.sessionID } }).catch(() => undefined)
+    if (session?.data?.parentID) return
     const typed = output.parts.filter(isTypedText)
     if (typed.length === 0) return
     const prompt = typed.map((part) => part.text).join("\n")
@@ -87,6 +94,11 @@ export const AiBehaviors: Plugin = async ({ client, directory }) => ({
     if (injection.ok) {
       for (const part of typed) part.text = part.text.replace(INJECTION_BLOCK, "")
       if (injection.text) typed[0].text = `${injection.text}\n\n${typed[0].text}`
+      if (injection.notices) {
+        await client.tui
+          .showToast({ body: { title: "ai-behaviors", message: injection.notices, variant: "info" } })
+          .catch(() => {})
+      }
       return
     }
 

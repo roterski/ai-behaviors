@@ -12,7 +12,9 @@
             for (see ai-behaviors.core/resolve-spawn). Missing or extra
             args: usage on stderr, exit 1.
     stdin   JSON {prompt, session_id, cwd}; each a string, or absent
-    exit 0  stdout is the marked text to inject before the prompt; empty means none
+    exit 0  stdout is the marked text to inject before the prompt; empty means none.
+            stderr holds one \"On call: x\" line per agent or group the
+            injection offers the main agent to spawn at its own judgement
     exit 1  the prompt must not be sent; stderr holds a one-line reason
 
   Semantics follow the Claude Code hook: a prompt with hashtags replaces the
@@ -66,13 +68,18 @@
   behavior set throws.
 
   A #:, #:: or #> token adds its one-shot block after whatever the hashtags
-  inject, and never enters the stored set."
+  inject, and never enters the stored set. With the block come :notices, one
+  line per unit it puts on call."
   [ctx active prompt]
   (let [tags (core/parse-hashtags prompt)
         orchestration (core/orchestration-context ctx prompt)
         block (:text orchestration)
-        keep-active {:inject (join-injections (core/reminder-context ctx active) block)
-                     :active active}]
+        with-block (fn [result]
+                     (cond-> result
+                       (seq (:on-call orchestration))
+                       (assoc :notices (core/on-call-notices (:on-call orchestration)))))
+        keep-active (with-block {:inject (join-injections (core/reminder-context ctx active) block)
+                                 :active active})]
     (cond
       (empty? tags)
       keep-active
@@ -93,8 +100,8 @@
         (if (empty? (:leaves expansion))
           ;; Every hashtag unknown: keep the set rather than wipe it.
           keep-active
-          {:inject (join-injections (core/injection-context ctx expansion) block)
-           :active (:leaves expansion)})))))
+          (with-block {:inject (join-injections (core/injection-context ctx expansion) block)
+                       :active (:leaves expansion)}))))))
 
 (defn respond
   "What to do with `prompt` while `active` (a vector of leaf tags, possibly
@@ -102,7 +109,8 @@
   Injection blocks already in `prompt` are ignored.
 
   Returns {:inject text-or-nil :active tags} — inject `text`, already marked,
-  and store `tags` — or {:refuse reason} when the prompt must not be sent,
+  and store `tags`, with :notices for the user when it puts agents on call —
+  or {:refuse reason} when the prompt must not be sent,
   including when the behavior set is broken (a composite cycle, say)."
   [ctx active prompt]
   (try
@@ -201,9 +209,11 @@
                     (catch Exception e {:refuse (one-line-reason e)}))]
     (if-let [reason (:refuse result)]
       (refuse! reason)
-      (when-let [text (:inject result)]
-        (print text)
-        (flush)))))
+      (do (binding [*out* *err*]
+            (doseq [notice (:notices result)] (println notice)))
+          (when-let [text (:inject result)]
+            (print text)
+            (flush))))))
 
 (defn -main
   "See the namespace docstring for the contract."
