@@ -1,0 +1,183 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Usage: ./tiers-sync [--host HOST]...          — write tier agents from tiers.json
+#        ./tiers-sync --check [--host HOST]...  — name newer models for pinned ids
+#
+# HOST is claude-code, eca or opencode; without --host, every host tiers.json
+# maps. Each mapped tier becomes an agent, aib-<tier>, in the host's agents
+# dir, with the host's model for it and an empty body. A file without this
+# script's marker is someone else's and is left alone; this script's files for
+# tiers no longer mapped are removed. The hooks warn while a mapped tier's
+# agent is missing, unmarked, or names another model.
+#
+# --check treats aliases as current (Claude Code's sonnet, opus, haiku, fable,
+# and any id ending in -latest) and compares every other id with the host's
+# model list: `opencode models` for opencode, models.dev for claude-code and
+# eca. It exits 1 when a newer model of the same family is listed; a dated
+# snapshot (-YYYYMMDD) is the same model as its undated id.
+# TIERS_MODEL_LIST, a file of model ids one per line, replaces those lists
+# (for tests).
+
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# TIERS_FILE, TIERS_AGENT_MARKER, TIERS_CC_ALIASES, tiers_load, tiers_mapped,
+# tiers_agent_dir: one definition, shared with the hooks.
+source "$REPO_DIR/hooks/tiers.sh"
+HOSTS_KNOWN="claude-code eca opencode"
+
+usage() { echo "Usage: $0 [--check] [--host claude-code|eca|opencode]..." >&2; exit 2; }
+
+check=""
+hosts=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --check) check=1; shift ;;
+    --host)  [ -n "${2:-}" ] && [[ " $HOSTS_KNOWN " == *" $2 "* ]] || usage
+             hosts+="$2 "; shift 2 ;;
+    *)       usage ;;
+  esac
+done
+
+command -v jq >/dev/null 2>&1 || { echo "tiers-sync needs jq" >&2; exit 1; }
+if [ ! -f "$TIERS_FILE" ]; then
+  echo "No $TIERS_FILE: nothing to sync." >&2
+  exit 0
+fi
+TIERS_HOST=claude-code tiers_load
+if [ -n "$TIERS_PROBLEM" ]; then
+  echo "Not a valid tiers config: $TIERS_FILE" >&2
+  exit 1
+fi
+if [ -z "$hosts" ]; then
+  hosts=$(jq -r --arg known "$HOSTS_KNOWN" '(.hosts // {}) | keys[] | select(. as $h | $known | split(" ") | index($h))' "$TIERS_FILE" | tr '\n' ' ')
+fi
+
+# "tier<TAB>model" per mapped tier of host $1, for tiers listed in "tiers".
+mapping() {
+  TIERS_HOST="$1" TIERS_LOADED=""
+  tiers_load
+  tiers_mapped
+}
+
+# The agent file for host $1, tier $2, model $3: frontmatter only.
+agent_file() {
+  local host="$1" tier="$2" model="$3"
+  printf -- '---\n%s\n' "$TIERS_AGENT_MARKER"
+  case "$host" in
+    claude-code) printf 'name: aib-%s\n' "$tier" ;;
+    eca) printf 'name: aib-%s\nmode: subagent\n' "$tier" ;;
+    opencode) printf 'mode: subagent\n' ;;
+  esac
+  printf 'description: Full-tool subagent on the "%s" tier of ai-behaviors model tiers. Spawn it when a <spawn> section names it.\n' "$tier"
+  printf 'model: %s\n---\n' "$model"
+}
+
+sync_host() {
+  local host="$1" dir tier model file wanted="" f
+  dir=$(TIERS_HOST="$host" tiers_agent_dir)
+  while IFS=$'\t' read -r tier model; do
+    [ -z "$tier" ] && continue
+    file="$dir/aib-$tier.md"
+    wanted+=" aib-$tier.md"
+    if [ -e "$file" ] && ! grep -qxF -- "$TIERS_AGENT_MARKER" "$file"; then
+      echo "  skipped: $file exists and was not written by tiers-sync" >&2
+      continue
+    fi
+    mkdir -p "$dir"
+    agent_file "$host" "$tier" "$model" > "$file"
+    echo "  wrote: $file ($model)"
+  done < <(mapping "$host")
+  for f in "$dir"/aib-*.md; do
+    [ -f "$f" ] || continue
+    [[ " $wanted " == *" $(basename "$f") "* ]] && continue
+    if grep -qxF -- "$TIERS_AGENT_MARKER" "$f"; then
+      rm -f "$f"
+      echo "  removed: $f (tier no longer mapped)"
+    fi
+  done
+}
+
+# Model ids host $1 lists, one per line; nothing when the list can't be had.
+model_list() {
+  if [ -n "${TIERS_MODEL_LIST:-}" ]; then
+    cat "$TIERS_MODEL_LIST"
+    return
+  fi
+  case "$1" in
+    opencode) command -v opencode >/dev/null 2>&1 && opencode models 2>/dev/null || true ;;
+    claude-code) curl -fsS --max-time 20 https://models.dev/api.json 2>/dev/null \
+                   | jq -r '.anthropic.models // {} | keys[]' 2>/dev/null || true ;;
+    eca) curl -fsS --max-time 20 https://models.dev/api.json 2>/dev/null \
+           | jq -r 'to_entries[] | .key as $p | (.value.models // {}) | keys[] | $p + "/" + .' 2>/dev/null || true ;;
+  esac
+}
+
+# The family of model id $1: the id with each run of digit groups ("5", "4-5",
+# "4.5.20250929") as "#": "claude-opus-5-5" and "claude-opus-6" are one family,
+# "gpt-5-mini" and "gpt-6" two.
+family() { sed -E 's/[0-9]+([-.][0-9]+)*/#/g' <<< "$1"; }
+# Its snapshot date: a trailing 8-digit group ("claude-opus-4-5-20251101" ->
+# "20251101"), or nothing.
+snapshot_date() { grep -oE '[-.@][0-9]{8}$' <<< "$1" | tr -d '.@-' || true; }
+# Its version: its digit groups but the snapshot date, zero-padded for sorting.
+version() {
+  local id="$1" date
+  date=$(snapshot_date "$id")
+  [ -n "$date" ] && id="${id%?"$date"}"
+  grep -oE '[0-9]+' <<< "$id" | awk '{ printf "%08d.", $1 }'
+}
+# Is id $1 newer than id $2, of the same family: a higher version, or the same
+# version with a later snapshot date when both have one. A dated snapshot is
+# never newer than its undated id: it's the same model.
+newer_than() {
+  local va vb da db
+  va=$(version "$1"); vb=$(version "$2")
+  [[ "$va" > "$vb" ]] && return 0
+  [ "$va" = "$vb" ] || return 1
+  da=$(snapshot_date "$1"); db=$(snapshot_date "$2")
+  [ -n "$da" ] && [ -n "$db" ] && [[ "$da" > "$db" ]]
+}
+
+check_host() {
+  local host="$1" tier model list fam newer candidate stale=0
+  list=""
+  while IFS=$'\t' read -r tier model; do
+    [ -z "$tier" ] && continue
+    if { [ "$host" = "claude-code" ] && [[ " $TIERS_CC_ALIASES " == *" $model "* ]]; } || [[ "$model" == *-latest ]]; then
+      echo "  $host $tier: $model (alias, always current)"
+      continue
+    fi
+    [ -n "$list" ] || list=$(model_list "$host")
+    if [ -z "$list" ]; then
+      echo "  $host $tier: $model (unchecked: no model list for $host)"
+      continue
+    fi
+    fam=$(family "$model")
+    newer=""
+    while IFS= read -r candidate; do
+      [ -n "$candidate" ] || continue
+      [ "$(family "$candidate")" = "$fam" ] || continue
+      if newer_than "$candidate" "$model" && { [ -z "$newer" ] || newer_than "$candidate" "$newer"; }; then
+        newer="$candidate"
+      fi
+    done <<< "$list"
+    if [ -n "$newer" ]; then
+      echo "  $host $tier: $model is stale: $newer is listed"
+      stale=1
+    else
+      echo "  $host $tier: $model (newest listed)"
+    fi
+  done < <(mapping "$host")
+  return "$stale"
+}
+
+status=0
+for host in $hosts; do
+  if [ -n "$check" ]; then
+    check_host "$host" || status=1
+  else
+    echo "Syncing tier agents for $host"
+    sync_host "$host"
+  fi
+done
+exit "$status"

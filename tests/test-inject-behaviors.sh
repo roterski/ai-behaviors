@@ -1257,6 +1257,331 @@ assert_contains "$OUT" "#=tour — Build the user's mental model of existing cod
   assert_contains "$OUT" "#zoom — Coarse to fine." && \
   assert_contains "$OUT" "#delta — Explain a change as the difference it makes." && pass
 
+# === Subagents ===
+
+echo ""
+echo "Subagents:"
+
+run_test "agent_token_gets_its_own_block"
+OUT=$(invoke "#:a:challenge" | context_of)
+assert_contains "$OUT" "<subagents>" && \
+  assert_contains "$OUT" "<agent name=\"a\">" && \
+  assert_contains "$OUT" "# #challenge — Challenge" && \
+  assert_contains "$OUT" "<combine agents=\"a\">" && \
+  assert_contains "$OUT" "# #all — All" && \
+  assert_eq "${OUT%%<subagents>*}" "" && pass
+
+run_test "repeat_and_comma_forms_are_equal"
+A=$(invoke "#:a:challenge #:a:deep" | context_of)
+reset_state
+B=$(invoke "#:a:challenge,deep" | context_of)
+assert_eq "$A" "$B" && assert_contains "$A" "# #deep — Deep" && pass
+
+run_test "agent_tokens_never_enter_state"
+invoke "#=design #concise" > /dev/null
+BEFORE=$(cat "$TEST_HOME/.claude/behaviors-state/test-session")
+OUT=$(invoke "#:a:challenge #::a+b:diff" | context_of)
+AFTER=$(cat "$TEST_HOME/.claude/behaviors-state/test-session")
+assert_eq "$AFTER" "$BEFORE" && \
+  assert_contains "$OUT" "Active: #=design #concise." && \
+  assert_contains "$OUT" "</subagents>" && pass
+
+run_test "main_tags_and_agents_stay_isolated"
+OUT=$(invoke "#Design #:a:challenge" | context_of)
+AGENT=$(sed -n '/<agent name="a">/,/<\/agent>/p' <<< "$OUT")
+assert_contains "$AGENT" "# #challenge — Challenge" && \
+  assert_not_contains "$AGENT" "# #=design" && \
+  assert_contains "$(cat "$TEST_HOME/.claude/behaviors-state/test-session")" "#=design" && \
+  assert_not_contains "$(cat "$TEST_HOME/.claude/behaviors-state/test-session")" "#challenge" && pass
+
+run_test "combinator_names_an_untagged_agent"
+OUT=$(invoke "#:a:challenge #::a+b:diff" | context_of)
+assert_contains "$OUT" "<agent name=\"b\">
+</agent>" && assert_contains "$OUT" "<combine agents=\"a b\">" && pass
+
+run_test "one_combine_group_per_prompt"
+OUT=$(invoke "#:a:challenge #::a+b:diff #::b+a:deep #::c:all" | context_of)
+ERR=$(cat "$STDERR_FILE")
+assert_contains "$OUT" "# #deep — Deep" && \
+  assert_not_contains "$OUT" "<agent name=\"c\">" && \
+  assert_contains "$ERR" "Ignored #::c:all: agent c has no known behavior" && pass
+
+run_test "tagged_agent_outside_group_is_on_call"
+OUT=$(invoke "#:a:challenge #:b:steel-man #::a:diff" | context_of)
+assert_contains "$OUT" "<subagents>"$'\n'"For this prompt only: spawn each agent below, except those inside <on-call>, as a subagent" && \
+  assert_contains "$OUT" "<on-call>"$'\n'"You may also spawn the agents below as subagents, at your own judgement, for this prompt" && \
+  assert_contains "$OUT" "<agent name=\"b\">" && \
+  assert_contains "$OUT" "</on-call>"$'\n'"</subagents>" && \
+  assert_contains "$(cat "$STDERR_FILE")" "On call: b" && pass
+
+run_test "framework_excludes_nested_blocks"
+OUT=$(invoke "#=code #:a:=frame" | context_of)
+assert_contains "$OUT" "blocks inside <subagents> or <pipeline> are never part of it" && \
+  assert_contains "$OUT" "For this prompt only: spawn each agent below" && pass
+
+run_test "unknown_agent_tags_reported_with_agent_name"
+invoke "#:a:nope #::a:zz" > /dev/null
+assert_contains "$(cat "$STDERR_FILE")" "Unknown behaviors: a:#nope combine:#zz" && pass
+
+run_test "url_and_glued_tokens_are_inert"
+OUT=$(invoke "see https://x.com#:a:challenge and x#::a:diff" | context_of)
+assert_empty "$OUT"
+
+run_test "clear_with_agent_token_conflicts"
+invoke "#CLEAR #:a:challenge" > /dev/null && RC=0 || RC=$?
+assert_eq "$RC" "2" && assert_contains "$(cat "$STDERR_FILE")" "Conflict" && pass
+
+run_test "explain_covers_agents_without_state"
+OUT=$(invoke "#EXPLAIN #:a:challenge" | context_of)
+assert_contains "$OUT" "<explain-subagents>" && \
+  assert_contains "$OUT" "If an <explain-subagents> section is present" && \
+  assert_not_contains "$OUT" "<explain-behaviors>" && pass
+
+# === Pipelines ===
+
+echo ""
+echo "Pipelines:"
+
+run_test "pipeline_token_renders_stages_in_order"
+OUT=$(invoke "#>Test>Review>Code*2 fix it" | context_of)
+assert_contains "$OUT" "<pipeline>" && \
+  assert_contains "$OUT" "<stage n=\"1\" name=\"Test\">" && \
+  assert_contains "$OUT" "<stage n=\"3\" name=\"Code\">" && \
+  assert_contains "$OUT" "Stage 2 (Review) runs at most 2 times" && \
+  assert_contains "$OUT" "If a stage carrying #triage reports a blocking finding" && \
+  assert_eq "${OUT%%<pipeline>*}" "" && pass
+
+run_test "pipeline_without_checker_counts_rounds"
+OUT=$(invoke "#>Code>Test*" | context_of)
+assert_contains "$OUT" "for at most 3 rounds" && \
+  assert_contains "$OUT" "do not pause for the user" && \
+  assert_not_contains "$OUT" "carrying #triage" && pass
+
+run_test "pipeline_tokens_never_enter_state"
+invoke "#=design #concise" > /dev/null
+BEFORE=$(cat "$TEST_HOME/.claude/behaviors-state/test-session")
+OUT=$(invoke "#>Test>Review" | context_of)
+AFTER=$(cat "$TEST_HOME/.claude/behaviors-state/test-session")
+assert_eq "$AFTER" "$BEFORE" && \
+  assert_contains "$OUT" "Active: #=design #concise." && \
+  assert_contains "$OUT" "</pipeline>" && pass
+
+run_test "pipeline_claims_agents_as_stages"
+OUT=$(invoke "#:r1:Review,challenge #:r2:Review #:x:deep #::r1+r2:diff #::y+z:all #>Test>r1+r2" | context_of)
+ERR=$(cat "$STDERR_FILE")
+assert_not_contains "$OUT" "spawn each agent below as a subagent" && \
+  assert_contains "$OUT" "<combine agents=\"r1 r2\">" && \
+  assert_contains "$OUT" "# #diff — Diff" && \
+  assert_contains "$ERR" "On call: x" && \
+  assert_contains "$ERR" "Ignored #::y+z:all: agents y, z have no known behavior" && \
+  assert_not_contains "$ERR" "On call: #::y+z:all" && pass
+
+run_test "one_pipeline_per_prompt"
+OUT=$(invoke "#>Test>Review #>Code" | context_of)
+assert_not_contains "$OUT" "name=\"Code\"" && \
+  assert_contains "$(cat "$STDERR_FILE")" "Ignored #>Code: one pipeline per prompt" && pass
+
+run_test "pipeline_with_unknown_stage_is_refused"
+OUT=$(invoke "#:a:challenge #>Test>nope" | context_of)
+ERR=$(cat "$STDERR_FILE")
+assert_eq "$OUT" "" && \
+  assert_contains "$ERR" "Ignored #>Test>nope: stage 2 has no known behavior" && \
+  assert_contains "$ERR" "Unknown behaviors: stage2:#nope" && pass
+
+run_test "pipeline_with_untagged_group_member_names_it"
+OUT=$(invoke "#:r1:challenge #>Test>r1+r2" | context_of)
+assert_eq "$OUT" "" && \
+  assert_contains "$(cat "$STDERR_FILE")" "Ignored #>Test>r1+r2: stage 2's agent r2 has no known behavior" && pass
+
+run_test "pipeline_cap_out_of_range_is_refused"
+OUT=$(invoke "#>Test*0" | context_of)
+assert_eq "$OUT" "" && \
+  assert_contains "$(cat "$STDERR_FILE")" "*N needs N from 1 to 999" && pass
+
+run_test "framework_excludes_pipeline_blocks"
+OUT=$(invoke "#=code #>Test" | context_of)
+assert_contains "$OUT" "blocks inside <subagents> or <pipeline> are never part of it" && pass
+
+run_test "clear_with_pipeline_token_conflicts"
+invoke "#CLEAR #>Test>nope" > /dev/null && RC=0 || RC=$?
+assert_eq "$RC" "2" && assert_contains "$(cat "$STDERR_FILE")" "Conflict" && pass
+
+run_test "explain_covers_pipeline_without_state"
+OUT=$(invoke "#EXPLAIN #>Test>Review*2" | context_of)
+assert_contains "$OUT" "<explain-pipeline>" && \
+  assert_contains "$OUT" "If an <explain-pipeline> section is present" && \
+  assert_not_contains "$OUT" "<explain-behaviors>" && pass
+
+# === Model tiers ===
+
+TIERS_JSON="$TEST_HOME/.config/ai-behaviors/tiers.json"
+write_tiers() { mkdir -p "$(dirname "$TIERS_JSON")"; printf '%s' "$1" > "$TIERS_JSON"; }
+sync_tiers() { XDG_CONFIG_HOME="$TEST_HOME/.config" "$REPO_DIR/tiers-sync" --host claude-code > /dev/null; }
+
+run_test "tiers_off_without_tiers_json"
+rm -f "$TIERS_JSON"
+OUT=$(invoke "#:a:Code #:b:Review" | context_of)
+assert_not_contains "$OUT" "<spawn>" && pass
+
+run_test "tiers_shipped_tier_file_picks_strong"
+write_tiers '{"tiers":["strong","cheap"],"hosts":{"claude-code":{"strong":"m-strong","cheap":"m-cheap"}}}'
+OUT=$(invoke "#:a:Code #:b:challenge,@cheap #:c:deep" | context_of)
+assert_contains "$OUT" "- a: subagent type aib-strong; report: a → strong → m-strong (from #=code)" && \
+  assert_contains "$OUT" "- b: subagent type aib-cheap; report: b → cheap → m-cheap (from @cheap)" && \
+  assert_contains "$OUT" "- c: general full-tool subagent, no model override; report: c → inherited (no tier)" && pass
+
+run_test "tiers_spawn_section_outside_agent_blocks"
+OUT=$(invoke "#:a:Code" | context_of)
+BEFORE_AGENT="${OUT%%<agent name=\"a\">*}"
+assert_contains "$BEFORE_AGENT" "</spawn>" && pass
+
+run_test "tiers_stale_until_synced"
+OUT=$(invoke "#:a:Code" | context_of)
+assert_contains "$OUT" "Tier agents missing or out of date on claude-code: aib-strong." && \
+  sync_tiers && \
+  OUT=$(invoke "#:a:Code" | context_of) && \
+  assert_not_contains "$OUT" "Tier agents missing" && \
+  assert_eq "$(sed -n 2p "$TEST_HOME/.claude/agents/aib-strong.md")" "# generated by ai-behaviors ./tiers-sync from tiers.json; edits are overwritten" && pass
+
+run_test "tiers_stale_when_model_changes_not_when_another_host_syncs"
+write_tiers '{"tiers":["strong","cheap"],"hosts":{"claude-code":{"strong":"m-strong","cheap":"m-cheap"},"opencode":{"strong":"x/y"}}}'
+XDG_CONFIG_HOME="$TEST_HOME/.config" "$REPO_DIR/tiers-sync" --host opencode > /dev/null
+OUT=$(invoke "#:a:Code" | context_of)
+assert_eq "$(sed -n 's/^model: //p' "$TEST_HOME/.config/opencode/agents/aib-strong.md")" "x/y" && \
+  assert_not_contains "$OUT" "Tier agents missing" && \
+  write_tiers '{"tiers":["strong","cheap"],"hosts":{"claude-code":{"strong":"m-other","cheap":"m-cheap"}}}' && \
+  OUT=$(invoke "#:a:Code" | context_of) && \
+  assert_contains "$OUT" "Tier agents missing or out of date on claude-code: aib-strong." && \
+  sync_tiers && \
+  write_tiers '{"tiers":["strong","cheap"],"hosts":{"claude-code":{"strong":"m-strong","cheap":"m-cheap"}}}' && sync_tiers && pass
+
+run_test "tiers_sync_check_snapshot_dates"
+# ./tiers-sync --check against models.txt; prints its output, then "exit=N"
+check_models() {
+  local code=0
+  XDG_CONFIG_HOME="$TEST_HOME/.config" TIERS_MODEL_LIST="$TEST_HOME/models.txt" "$REPO_DIR/tiers-sync" --check --host eca || code=$?
+  echo "exit=$code"
+}
+write_tiers '{"tiers":["a","b","c","d"],"hosts":{"eca":{"a":"p/claude-opus-4-5","b":"p/claude-opus-4-5-20251001","c":"p/gpt-5-mini","d":"p/claude-opus-4-6"}}}'
+printf '%s\n' p/claude-opus-4-5 p/claude-opus-4-5-20251101 p/claude-opus-4-5-20251001 p/gpt-5-mini p/gpt-6 p/claude-opus-4-6 > "$TEST_HOME/models.txt"
+CHECK=$(check_models)
+assert_contains "$CHECK" "eca a: p/claude-opus-4-5 is stale: p/claude-opus-4-6 is listed" && \
+  assert_contains "$CHECK" "eca b: p/claude-opus-4-5-20251001 is stale: p/claude-opus-4-6 is listed" && \
+  assert_contains "$CHECK" "eca c: p/gpt-5-mini (newest listed)" && \
+  assert_contains "$CHECK" "eca d: p/claude-opus-4-6 (newest listed)" && \
+  assert_contains "$CHECK" "exit=1" && \
+  write_tiers '{"tiers":["a","b"],"hosts":{"eca":{"a":"p/claude-opus-4-6","b":"p/claude-opus-4-5-20251001"}}}' && \
+  printf '%s\n' p/claude-opus-4-6 p/claude-opus-4-6-20260101 p/claude-opus-4-5-20251001 p/claude-opus-4-5-20251101 > "$TEST_HOME/models.txt" && \
+  CHECK=$(check_models) && \
+  assert_contains "$CHECK" "eca a: p/claude-opus-4-6 (newest listed)" && \
+  assert_contains "$CHECK" "eca b: p/claude-opus-4-5-20251001 is stale: p/claude-opus-4-6 is listed" && \
+  write_tiers '{"tiers":["b"],"hosts":{"eca":{"b":"p/claude-opus-4-5-20251001"}}}' && \
+  printf '%s\n' p/claude-opus-4-5 p/claude-opus-4-5-20251001 p/claude-opus-4-5-20251101 > "$TEST_HOME/models.txt" && \
+  CHECK=$(check_models) && \
+  assert_contains "$CHECK" "eca b: p/claude-opus-4-5-20251001 is stale: p/claude-opus-4-5-20251101 is listed" && pass
+write_tiers '{"tiers":["strong","cheap"],"hosts":{"claude-code":{"strong":"m-strong","cheap":"m-cheap"}}}'
+
+run_test "tiers_unusable_exact_model_falls_back_to_tier_file"
+OUT=$(invoke "#:a:Code,@claude-opus-5-5" | context_of)
+assert_contains "$OUT" "- a: subagent type aib-strong; report: a → strong → m-strong (from #=code; @claude-opus-5-5 is not a tier, and claude-code takes only sonnet, opus, haiku, fable)" && pass
+
+run_test "tiers_stage_label_drops_model_refs"
+OUT=$(invoke "#>Test,@cheap>Review*2" | context_of)
+assert_contains "$OUT" '<stage n="1" name="Test">' && \
+  assert_contains "$OUT" "Stage 2 (Review) runs at most 2 times" && pass
+
+run_test "tiers_bad_tier_name_is_invalid_config"
+write_tiers '{"tiers":["a b"],"hosts":{"claude-code":{"a b":"opus"}}}'
+OUT=$(invoke "#:a:challenge,@opus" | context_of)
+assert_contains "$(cat "$STDERR_FILE")" "not a valid tiers config" && \
+  assert_not_contains "$OUT" "aib-" && pass
+write_tiers '{"tiers":["strong","cheap"],"hosts":{"claude-code":{"strong":"m-strong","cheap":"m-cheap"}}}'
+
+run_test "tiers_warnings_on_stderr"
+invoke "#:a:Code,@cheap,@strong #::a:diff,@x" > /dev/null
+assert_contains "$(cat "$STDERR_FILE")" "a: @strong ignored; one @ per agent" && \
+  assert_contains "$(cat "$STDERR_FILE")" "combine: @x ignored; the merge runs in the main agent" && pass
+
+run_test "tiers_pipeline_stage_of_only_model_is_refused"
+OUT=$(invoke "#>@strong>Code" | context_of)
+assert_eq "$OUT" "" && \
+  assert_contains "$(cat "$STDERR_FILE")" "stage 1 has no known behavior" && pass
+
+run_test "tiers_bad_tiers_json_is_ignored_with_warning"
+write_tiers 'nope'
+OUT=$(invoke "#:a:Code,@opus" | context_of)
+assert_contains "$(cat "$STDERR_FILE")" "not a valid tiers config" && \
+  assert_not_contains "$OUT" "aib-" && pass
+rm -f "$TIERS_JSON"
+
+# === On call ===
+
+run_test "pipeline_agent_no_stage_names_is_on_call"
+OUT=$(invoke "#>Code>Review #:edges:boundary fix bill.py" | context_of)
+ERR=$(cat "$STDERR_FILE")
+assert_contains "$OUT" "</stage>"$'\n'"<on-call>"$'\n'"You may also spawn the agents below as subagents, at your own judgement, for as long as this pipeline runs" && \
+  assert_contains "$OUT" "<agent name=\"edges\">"$'\n'"<behavior-modifiers>" && \
+  assert_contains "$OUT" "</on-call>"$'\n'"</pipeline>" && \
+  assert_not_contains "$OUT" "A <group> below is called whole" && \
+  assert_eq "$ERR" "On call: edges" && pass
+
+run_test "pipeline_unused_combinator_is_on_call_group"
+OUT=$(invoke "#>Code>Test #:r1:Review,challenge #:r2:Review,steel-man #::r1+r2:diff" | context_of)
+ERR=$(cat "$STDERR_FILE")
+assert_contains "$OUT" "A <group> below is called whole" && \
+  assert_contains "$OUT" "<group agents=\"r1 r2\">"$'\n'"<agent name=\"r1\">" && \
+  assert_contains "$OUT" "</combine>"$'\n'"</group>"$'\n'"</on-call>" && \
+  assert_not_contains "$OUT" "<stage n=\"3\"" && \
+  assert_eq "$ERR" "On call: #::r1+r2:diff" && pass
+
+run_test "second_combinator_is_on_call_group"
+OUT=$(invoke "#:a:challenge #:b:steel-man #:c:deep #::a+b:diff #::b+c:all" | context_of)
+assert_contains "$OUT" "<group agents=\"b c\">" && \
+  assert_contains "$(cat "$STDERR_FILE")" "On call: #::b+c:all" && \
+  assert_not_contains "$(cat "$STDERR_FILE")" "On call: c" && pass
+
+run_test "on_call_agent_without_known_behavior_is_left_out"
+OUT=$(invoke "#>Code #:x:nope" | context_of)
+ERR=$(cat "$STDERR_FILE")
+assert_not_contains "$OUT" "<on-call>" && \
+  assert_contains "$OUT" "</pipeline>" && \
+  assert_contains "$ERR" "Ignored agent x: no known behavior" && \
+  assert_contains "$ERR" "Unknown behaviors: x:#nope" && \
+  assert_not_contains "$ERR" "On call" && pass
+
+run_test "bad_tiers_json_is_warned_once_per_prompt"
+write_tiers 'nope'
+invoke "#>Code,@opus #:x:deep,@opus" > /dev/null
+assert_eq "$(grep -c 'not a valid tiers config' "$STDERR_FILE")" "1" && pass
+rm -f "$TIERS_JSON"
+
+run_test "explain_names_on_call_and_prints_no_notice"
+OUT=$(invoke "#EXPLAIN #>Code #:edges:boundary" | context_of)
+assert_contains "$OUT" "If that section holds an <on-call> section" && \
+  assert_not_contains "$(cat "$STDERR_FILE")" "On call" && pass
+
+run_test "task_notification_prompt_is_left_alone"
+reset_state
+invoke "#Frame" > /dev/null
+BEFORE=$(cat "$TEST_HOME/.claude/behaviors-state/test-session")
+OUT=$(invoke "  <task-notification>
+<result>Use #Refactor here.</result>
+</task-notification>")
+assert_empty "$OUT" && \
+  assert_eq "$(cat "$TEST_HOME/.claude/behaviors-state/test-session")" "$BEFORE" && pass
+reset_state
+
+run_test "task_notification_after_leading_newlines_and_tabs_is_left_alone"
+OUT=$(invoke $'\r\n\t <task-notification> #Refactor')
+assert_empty "$OUT" && pass
+
+run_test "task_notification_tag_elsewhere_is_a_normal_prompt"
+OUT=$(invoke "see <task-notification> #Refactor" | context_of)
+OUT2=$(invoke "<task-notification-x> #Refactor" | context_of)
+assert_contains "$OUT" "# #=refactor" && \
+  assert_contains "$OUT2" "# #=refactor" && pass
+reset_state
+
 # === Summary ===
 
 echo ""

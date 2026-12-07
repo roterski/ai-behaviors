@@ -36,6 +36,11 @@ else
   echo "  already registered: inject-behaviors.sh"
 fi
 
+# --- Model tiers: tier agents from tiers.json, when there is one ---
+if [ -f "${XDG_CONFIG_HOME:-$HOME/.config}/ai-behaviors/tiers.json" ]; then
+  "$REPO_DIR/tiers-sync" --host claude-code || echo "  warning: ./tiers-sync --host claude-code failed; tier agents may be stale"
+fi
+
 # --- html-channel (used by #html) ---
 if command -v bbin >/dev/null 2>&1; then
   if out=$(bbin install io.github.roterski/html-channel 2>&1); then

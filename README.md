@@ -254,6 +254,124 @@ Meta-keywords are not behaviors — they control the hook itself.
 
 `#EXPLAIN` can be combined with behaviors (`#EXPLAIN #=code #deep`) or used alone to explain the currently active set. Cannot be combined with `#CLEAR`.
 
+### Subagents
+
+Give named subagents their own behaviors, and say how their outputs merge:
+
+```
+Is prompt-only config reliable enough? #:a:challenge #:b:steel-man #::a+b:diff
+```
+
+| Token            | Meaning                                                                 |
+|------------------|-------------------------------------------------------------------------|
+| `#:a:challenge`  | Spawn subagent `a` with `#challenge`. Repeat (`#:a:challenge #:a:deep`) or comma-list (`#:a:challenge,deep`) for several tags; composites and modes work as usual |
+| `#::a+b:diff`    | After `a` and `b` return, merge their outputs under `#diff`. An agent named only here is spawned with no behaviors — a baseline |
+
+Every agent gets the same task: your prompt. A subagent gets only its own tags, never the main agent's. Without a `#::` token, outputs merge under `#all`.
+
+Combinators are ordinary behaviors, resolved like any tag (so project and user overrides work), applied to the merge only:
+
+| Combinator | Merge                                                               |
+|------------|---------------------------------------------------------------------|
+| `#all`     | Every output in full, under its agent name                          |
+| `#diff`    | Only where the agents' conclusions differ                           |
+| `#first`   | The first output to arrive; the others are stopped where the host allows |
+
+Any other behavior works too: `#::a+b:=converge`, `#::a+b:challenge`.
+
+- **One-shot.** Agent and combinator tokens apply to their own prompt only. They are never stored, and a prompt with only these tokens keeps the active behaviors.
+- **One combine group per prompt; the rest are on call.** More `#::` tokens over the same agents add tags. Only the first group is spawned: a `#::` token over other agents, and a tagged agent left out of every group, are [on call](#on-call-agents).
+- **The main agent relays.** The hook injects each agent's text and an instruction to copy it, character for character, into that agent's spawn prompt. Nothing but the model enforces that copy. In tests it was exact in 10 of 10 spawns through the hook, and 23 of 25 with the injection simulated (`tests/dogfood/subagents/KEY.md`); fresh sessions only, long sessions are unmeasured.
+- `#CLEAR` cannot be combined with these tokens. `#EXPLAIN` explains them.
+
+### Pipelines
+
+Run stages one after another, each a fresh subagent that gets the previous stage's output:
+
+```
+Make bill.py correct and robust. #>Test>Review>Code*3
+```
+
+| Token                 | Meaning                                                                 |
+|-----------------------|-------------------------------------------------------------------------|
+| `#>Test>Review>Code`  | Run Test, then Review, then Code, once. A stage is a comma list of tags (`Review,challenge`), a `#:` agent name, or a group (`r1+r2`) |
+| `#>…*3`               | Loop back to the first stage. With a `#triage` stage (Review has it), `*3` means at most 3 runs of that stage, and its last run ends the pipeline; without one, at most 3 rounds. `*` alone is `*3` |
+
+A `#:` name used as a stage wins over a behavior of the same name. A group stage spawns its agents in parallel and merges them by the `#::` token over the same agents (default `#all`); the merge is all the next stage sees:
+
+```
+#:r1:Review,challenge #:r2:Review,steel-man #::r1+r2:all #>Test>r1+r2>Code*
+```
+
+Pick the group's combinator for the stage after it: `#diff` keeps only disagreements, so findings both reviewers agree on reach Code as bare names, without locations. `#all` keeps them whole.
+
+- **Pauses and stops come from `#triage`.** When a `#triage` stage reports a blocking finding, the pipeline stops before the next stage and asks you which to fix; non-blocking findings pass on as accepted. A clean report from the first `#triage` stage ends the pipeline early. The last stage never asks: it ends with a report. A pipeline with no `#triage` stage never pauses.
+- **One-shot, one per prompt.** The token applies to its own prompt and is never stored. A second `#>` token is ignored, with a warning. With a `#>` token in the prompt, `#:` and `#::` tokens define its stages, and no `<subagents>` block is injected: agents and groups it doesn't use are [on call](#on-call-agents).
+- **Refused whole.** A stage with no known behavior, a group member with none (group members need tags, unlike plain `#:` agents), or `*N` outside 1–999, drops the pipeline with a warning naming why, rather than running it with a hole.
+- **The main agent relays.** As with subagents, nothing but the model enforces order and copying. Through a prototype of this hook in Claude Code, opus and sonnet ran every stage in order with its text exact (14 of 14 spawns across three models), passed 80–93% of each stage's output on verbatim, paused at Review and ended on the last Review with a report (`ai/spike/pipeline-hook-e2e.finding.md`). Haiku kept order and stage text but paused at Test under an earlier wording that let any stage pause. Through this hook, all three models (opus, sonnet, haiku) ran it as written: 15 of 15 spawns in order with exact text, 81–94% of each output passed on, all paused at Review and ended on the last Review (`tests/dogfood/pipelines/KEY.md`). One run per model, fresh sessions only.
+- `#CLEAR` cannot be combined with a `#>` token. `#EXPLAIN` explains the pipeline.
+
+### On-call agents
+
+A `#:` agent or `#::` group that the prompt's subagents or pipeline don't spawn is on call: the main agent may spawn it at its own judgement, as often as it finds useful, or never.
+
+```
+Make bill.py correct and robust. #>Code>Review #:edges:boundary
+Make bill.py correct and robust. #>Code>Test #:r1:Review,challenge #:r2:Review,steel-man #::r1+r2:diff
+```
+
+In the first, Code and Review run as usual, and `edges` is on call. In the second, no stage is a group, so `r1+r2` is an on-call group: when called, both agents run in parallel and their outputs merge by `#diff`. An agent in an on-call group is on call only as part of it.
+
+- **Which are on call.** With a pipeline: agents no stage names, and `#::` tokens over a set no group stage has. With subagents: tagged agents outside the spawned group, and `#::` tokens over other agents. With neither, every `#:` agent is spawned, as before.
+- **For how long.** With a pipeline, the whole run, including after a `#triage` pause. With subagents, that prompt.
+- **What the main agent does with them.** It copies an agent's text into the spawn prompt, as for subagents, then says what it wants. The output is its to use: it may pass any of it on to a stage or into the merge, or not. Its final reply holds one line per on-call agent or group: whether it called it, how many times, and why.
+- **Notices.** The hook prints `On call: edges` (or `On call: #::r1+r2:diff`) on stderr; opencode shows the same lines as a toast. An on-call agent with no known behavior is left out with `Ignored agent x: no known behavior`, and a group holding one with `Ignored #::y+z:all: agent y has no known behavior`. `#EXPLAIN` says which are on call.
+- **Model tiers apply.** On-call agents get their own `<spawn>` section, worded for a spawn that may not happen.
+- **Measured with opus and sonnet as the main agent.** Across three spikes on Claude Code and opencode, with earlier wordings of this section, they called a relevant on-call agent (a `#boundary` prober beside a pipeline over float-money code) in 7 of 7 runs and left an irrelevant one (`#=tour`) alone in 7 of 7. They copied the agent's text exactly in every on-call spawn, spawned an on-call group whole and merged it in both calls, and wrote the report line every time (`ai/spike/oncall-agent-judgement.finding.md`, `oncall-agent-opencode.finding.md`, `oncall-design-check.finding.md`). One run per model and condition. The `<subagents>` wording is unmeasured.
+- **Haiku as the main agent may call agents that don't fit and relay inexactly.** In the same spikes it called the irrelevant agent on opencode in 2 of 2 runs, dropped the wrapper tags on every spawn of a group on Claude Code, and once left out the report line.
+- **ECA keeps ignoring them**, with a warning, as before this section existed.
+
+### Model tiers
+
+Say how strong a subagent's model should be, per agent or stage, and let each harness map that to a model you'd accept there:
+
+```
+#:a:Review #:b:Review,@cheap #::a+b:diff
+#>Test,@cheap>Review>Code,@opus
+```
+
+A tier is a name you define in `~/.config/ai-behaviors/tiers.json` (under `$XDG_CONFIG_HOME` when set), strongest first, with each harness's model for it. Names use behavior-name characters (`a-z`, `A-Z`, `0-9`, `_`, `-`), since they become agent and file names:
+
+```json
+{"tiers": ["strong", "cheap"],
+ "default": null,
+ "hosts": {
+   "claude-code": {"strong": "opus", "cheap": "haiku"},
+   "opencode":    {"strong": "openrouter/~anthropic/claude-sonnet-latest",
+                   "cheap":  "openrouter/~google/gemini-flash-latest"},
+   "eca":         {"strong": "anthropic/claude-opus-5-5"}}}
+```
+
+Then run `./tiers-sync`. It writes one agent per mapped tier into each harness's agents dir (`~/.claude/agents/`, `~/.config/opencode/agents/`, `~/.config/eca/agents/`) as `aib-<tier>.md`: frontmatter with the model, no body. The installers run it too when `tiers.json` exists.
+
+A subagent's model comes from the first of:
+
+| Source | Example | |
+|---|---|---|
+| `@x` in its tag list | `#:a:Review,@cheap`, `#>Code,@strong` | A tier name, else an exact model. An exact model the harness can't take falls through to the rows below, and the report says so. One per agent or stage; on a `#::` merge it's ignored, with a warning |
+| The strongest `tier` file among its tags | `behaviors/=code/tier` holds `strong` | `=code`, `=review`, `=debug`, `=refactor` and `=test` ship as `strong`. Override per project or user like any behavior file |
+| `"default"` in `tiers.json` | `"default": "cheap"` | |
+| Nothing | | The harness picks, as before |
+
+With a tier or `@x` in play, the hook adds a `<spawn>` section to the `<subagents>` or `<pipeline>` block: which agent type or model each spawn uses, and a line for the main agent to report, such as `a → strong → opus (from #=review)`. Without one, the block is unchanged. Without `tiers.json`, `tier` files and `"default"` do nothing; an `@x` still resolves as an exact model.
+
+- **Each harness takes what it can.** A tier mapped for the harness spawns `aib-<tier>`. An exact model works on Claude Code only, and only as `sonnet`, `opus`, `haiku` or `fable`: opencode has no per-spawn model, and whether ECA does is untested. An exact model the harness can't take gives way to the `tier` file or default (`a → strong → opus (from #=code; @claude-opus-5-5 is not a tier, and claude-code takes only sonnet, opus, haiku, fable)`). Anything else is spawned with no model override, and the report says why (`a → inherited (tier cheap from @cheap is not mapped for eca)`).
+- **Stale agents are flagged.** When a tier's agent file is missing, lacks `./tiers-sync`'s marker, or names another model than `tiers.json` maps for that harness, the `<spawn>` section asks the main agent to tell you to run `./tiers-sync`. The hook never writes files.
+- **`./tiers-sync --check`** names newer models for ids that pin a version, from `opencode models` or models.dev; aliases (`opus`, any `…-latest`) count as current, and a dated snapshot (`…-4-5-20251101`) is the same model as its undated id. It exits 1 when one is stale.
+- **Your own agent files are safe.** `./tiers-sync` only touches files carrying its marker line; it removes its own files for tiers you unmap.
+- **The Clojure API needs a host.** `api/context` renders `<spawn>` only with `:host` (`"claude-code"`, `"eca"`, `"opencode"`); `ai-behaviors.session` requires it as `--host`, which the opencode plugin passes.
+- **The main agent relays.** As with subagents, nothing but the model makes it use the agent type it was given; the report lines make a miss visible.
+
 ### Methodology composition
 
 Modes define the interaction loop. Behaviors fill in the methodology. The same mode with different behaviors produces different approaches:
@@ -316,13 +434,15 @@ The first opencode run in a project with any plugin installed fetches `@opencode
 
 It needs [babashka](https://github.com/babashka/babashka#installation) (`bb`) on PATH: the plugin hands each prompt to `bb -m ai-behaviors.session`, which resolves the hashtags with the same code as the [Clojure API](#clojure-api).
 
-It differs from the Claude Code hook in three ways:
+It differs from the Claude Code hook in four ways:
 
 - **The behaviors are visible.** They are prepended to the text of your message inside `<ai-behaviors>…</ai-behaviors>`, so they show in the transcript. opencode has no hidden channel the model treats as instructions. A message that comes back with such a block (after `/undo`) gets it replaced, and the hashtags quoted inside it don't count. The same goes for a block you paste on purpose: it is removed before the message is sent.
 - **When it can't resolve, it refuses.** If `bb` is missing, fails, or takes over 15 s, the prompt is not sent. Your text goes back into the input box. opencode shows "Failed to send prompt" (the plugin's toast with the reason may be replaced by it). `opencode run` exits 1 with "Unexpected server error". The new behavior set is stored as soon as bb answers, so if another plugin refuses the message after this one has run, the hashtags you typed are active even though the prompt wasn't sent.
+- **Subagents get no injection.** A subagent's session (one with a parent) is left alone, so it gets only what its spawn prompt carries, as on Claude Code, whose hook never sees subagent prompts.
 - **Headless prompts are quoted.** `opencode run` wraps every argument containing a space in literal quotes, so `opencode run "#CLEAR"` works but `opencode run "#CLEAR now"` sends `"#CLEAR now"`, where `#CLEAR` doesn't count. Give a leading hashtag its own argument: `opencode run '#Frame' 'add feature X'`.
 
 Behaviors stay active per session, as with the hook: a prompt without hashtags gets a short reminder of the active set, and `#CLEAR` and `#EXPLAIN` work as described in [Meta-Keywords](#meta-keywords).
+[Subagent](#subagents) and [pipeline](#pipelines) tokens work as with the hook: their block follows the behaviors, and they never change the active set. opencode's main agent spawns them with its task tool, one at a time, with no per-spawn model. Relay was exact in a spike with opus, sonnet and haiku: 12 of 12 stage spawns in order and 4 of 4 [on-call](#on-call-agents) spawns (`ai/spike/oncall-agent-opencode.finding.md`). `On call:` notices show as a toast.
 State is kept in `~/.config/opencode/.behaviors/<session id>` (under `$XDG_CONFIG_HOME` when that is set).
 
 ## Uninstall
@@ -347,6 +467,10 @@ See the output-examples folder for generated python snake games with various fra
 5. If a behavior's directory holds a `catalog` file (as `=route`'s does), appends a `<behavior-catalog>` after its text — one line per behavior resolvable from here (project-local, user-local, repo)
 6. Injects the content as ephemeral additional context
 7. The LLM follows the directives until the next prompt with hashtags replaces them
+8. `#:agent:tag` and `#::a+b:tag` tokens, if any, add a `<subagents>` block after it: each agent's own injection, and the combine step's behaviors (see [Subagents](#subagents))
+9. A `#>a>b` token instead adds a `<pipeline>` block: the stage order, loop and pause rules, and each stage's own injection (see [Pipelines](#pipelines))
+10. Agents and groups the block doesn't spawn go in an `<on-call>` section at its end (see [On-call agents](#on-call-agents))
+11. A prompt that starts with `<task-notification>` (a background subagent's result coming back) is left alone: the hashtags it quotes are the subagent's, not yours
 
 ## Clojure API
 
@@ -365,7 +489,7 @@ To apply behaviors to a prompt in your own program rather than through the hook,
 
 Runs on [babashka](https://babashka.org/) — `bb -e "(require '[ai-behaviors.api :as ab]) (println (ab/augment \"#Code #deep\"))"` from the repo root.
 
-**The API is stateless.** This is the one place it differs from the hook: behaviors do not stick across calls. Every prompt carries its own hashtags, and a prompt without hashtags comes back untouched rather than keeping the previous set. Session stickiness lives in the hook's state file, not here.
+**The API is stateless.** This is the one place it differs from the hook: behaviors do not stick across calls. Every prompt carries its own hashtags, and a prompt without hashtags or subagent tokens comes back untouched rather than keeping the previous set. Session stickiness lives in the hook's state file, not here.
 
 Each function takes an optional second argument — a context, or overrides to build one with:
 
@@ -407,9 +531,13 @@ behaviors/
 │   ├── README.md      # human docs: what, why, rules, common prompts
 │   ├── prompt.md      # terse text injected into the LLM's context
 │   ├── compose        # (composites only) hashtags this composite expands to
+│   ├── tier           # (optional) model tier for subagents carrying it
 │   └── catalog        # (optional, empty) append the behavior catalog to this behavior
 hooks/
-└── inject-behaviors.sh
+├── inject-behaviors.sh
+├── eca-inject-behaviors.sh
+└── tiers.sh           # model tiers, sourced by both hooks
+tiers-sync             # tier agents from tiers.json; --check for stale models
 opencode/
 └── ai-behaviors.ts    # opencode plugin; calls ai-behaviors.session
 src/ai_behaviors/
@@ -425,6 +553,8 @@ From the repo root:
 - `bash tests/test-inject-behaviors.sh` and `bash tests/test-eca-inject-behaviors.sh` — the Claude Code and ECA hooks (need `jq`)
 - `bb test` — the Clojure API and `ai-behaviors.session`, standalone
 - `bb parity` — both hooks inject exactly what `ai-behaviors.core` does, for the shipped behaviors, and the Claude Code hook's reminder matches `core/reminder-context` (needs `bash` and `jq`)
+- `tests/dogfood/tiers/KEY.md` — model tiers through the real hook and plugin: which agent each spawn ran as
+- `tests/dogfood/oncall/KEY.md` — on-call agents through the real hook and plugin: who got called, relay, report lines, no injection in opencode subagents
 - `tests/dogfood/opencode/KEY.md` — a manual run of the opencode plugin: install, injection, stickiness, `#CLEAR`/`#EXPLAIN`, refusal
 - `tests/dogfood/converge/KEY.md` — a manual end-to-end run of `#Collate` → `#Converge` → Crux loop, with planted flaws and pass/fail checks
 - `tests/dogfood/stepback/KEY.md` — a manual run of a stuck session → `#Stepback` → fresh-session handoff, with plants and pass/fail checks
