@@ -330,6 +330,14 @@
         (testing "the section is the block's last child"
           (is (str/ends-with? (:text (pipeline "#>=code>=review #:edges:boundary")) "</on-call>\n</pipeline>"))
           (is (str/ends-with? (:text (subagents "#:a:challenge #:b:diff #::a:all")) "</on-call>\n</subagents>")))
+        (testing "inside <subagents>, the first line leaves the on-call agents out"
+          (is (= core/subagents-on-call-first-line
+                 (second (str/split-lines (:text (subagents "#:a:challenge #:b:diff #::a:all"))))))
+          (is (= (first core/subagents-instruction)
+                 (second (str/split-lines (:text (subagents "#:a:challenge #:b:diff #::a+b:all"))))))
+          (is (= (first core/subagents-instruction)
+                 (second (str/split-lines (:text (subagents "#:a:challenge #:x:nope #::a:all")))))
+              "nothing left on call: today's line"))
         (testing "inside <subagents>, the wording fits a block without stages"
           (is (= ["You may also spawn the agents below as subagents, at your own judgement, for this prompt: before, while or after the agents above run, as often as you find useful, or never. Only you spawn them; the agents above don't."
                   "Each spawn prompt starts with that agent's text between <agent> and </agent>, copied character for character, then what you want it to do."
@@ -362,9 +370,11 @@
           (let [result (pipeline "#>=code #:x:nope #::y+z:diff")]
             (is (not (str/includes? (:text result) "<on-call>")))
             (is (= ["x:#nope"] (:missing result)))
-            (is (= ["Ignored agent x: no known behavior" "Ignored agent y: no known behavior"
-                    "Ignored agent z: no known behavior"]
-                   (:warnings result)))))
+            (is (= ["Ignored agent x: no known behavior"
+                    "Ignored #::y+z:diff: agents y, z have no known behavior"]
+                   (:warnings result))))
+          (is (= ["Ignored #::y+r1:diff: agent y has no known behavior"]
+                 (:warnings (pipeline "#>=code #:r1:challenge #::y+r1:diff")))))
         (testing "unknown tags of on-call agents and group merges are listed"
           (is (= ["x:#nope" "r1:#qq" "r1+r2:combine:#zz"]
                  (:missing (pipeline "#>=code #:x:boundary,nope #:r1:challenge,qq #:r2:diff #::r1+r2:zz")))))

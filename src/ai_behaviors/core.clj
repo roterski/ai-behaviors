@@ -606,6 +606,11 @@
    "A subagent gets only its own agent's text."
    "The blocks inside <agent> and <combine> are not yours: they don't replace your own operating mode, modifiers or framework."])
 
+(def subagents-on-call-first-line
+  "`subagents-instruction`'s first line in a block with an <on-call> section,
+  whose agents are below it too but not to be spawned unasked."
+  "For this prompt only: spawn each agent below, except those inside <on-call>, as a subagent, in parallel, with this prompt's task. A later prompt spawns agents only through its own #: tokens.")
+
 (def subagents-instruction-last
   "The last line of `subagents-instruction`: the <spawn> section follows it."
   (last subagents-instruction))
@@ -851,19 +856,23 @@
   Returns {:text … :units [\"x\" \"#::y+z:all\"] :missing [\"x:#nope\" …] :warnings […]};
   :text is nil when nothing is left on call. :units name what the section
   offers, for \"On call:\" notices. An agent with no known behavior, or a group
-  holding one, is left out with a warning."
+  holding one, is left out with a warning naming it."
   [ctx kind {:keys [agents groups]}]
   (let [expand (fn [{:keys [name tags]}] [name (expand-tags ctx tags)])
-        known? (fn [[_ exp]] (seq (:leaves exp)))
         agents (for [agent agents] (assoc agent :exp (second (expand agent))))
         groups (for [group groups]
                  (assoc group
                         :members (mapv expand (:agents group))
                         :merge-exp (expand-tags ctx (:tags group))))
-        empty-names (concat (for [{:keys [name exp]} agents :when (empty? (:leaves exp))] name)
-                            (for [{:keys [members]} groups, [name exp] members
-                                  :when (empty? (:leaves exp))]
-                              name))
+        unknown-members (fn [{:keys [members]}] (vec (for [[name exp] members :when (empty? (:leaves exp))] name)))
+        left-out (concat (for [{:keys [name exp]} agents :when (empty? (:leaves exp))]
+                           (str "Ignored agent " name ": no known behavior"))
+                         (for [{:keys [token] :as group} groups
+                               :let [names (unknown-members group)]
+                               :when (seq names)]
+                           (str "Ignored " token ": "
+                                (if (next names) "agents " "agent ") (str/join ", " names)
+                                (if (next names) " have" " has") " no known behavior")))
         missing (concat (for [{:keys [name exp]} agents, tag (:missing exp)] (str name ":" tag))
                         (mapcat (fn [{:keys [members merge-exp] :as group}]
                                   (concat (for [[name exp] members, tag (:missing exp)] (str name ":" tag))
@@ -871,7 +880,7 @@
                                             (str (group-label group) ":combine:" tag))))
                                 groups))
         agents (filter #(seq (:leaves (:exp %))) agents)
-        groups (filter #(every? known? (:members %)) groups)
+        groups (remove #(seq (unknown-members %)) groups)
         resolved (vec (concat (for [{:keys [name tags models exp]} agents]
                                 (resolve-spawn ctx name tags (:leaves exp) models))
                               (for [{:keys [agents members] :as group} groups
@@ -896,8 +905,7 @@
      :missing (vec missing)
      :warnings (vec (concat (when (some :tiered? resolved) (tiers-warnings ctx))
                             (mapcat :warnings resolved)
-                            (for [name (distinct empty-names)]
-                              (str "Ignored agent " name ": no known behavior"))
+                            left-out
                             (for [{:keys [models] :as group} groups :when (seq models)]
                               (str (group-label group) ":combine: @" (str/join ", @" models)
                                    " ignored; the merge runs in the main agent"))))}))
@@ -935,7 +943,8 @@
                            (concat combine-instruction [(behavior-blocks ctx combine-exp)]))]
       (without-empty
        {:text (tagged-section "<subagents>" "</subagents>"
-                             (concat subagents-instruction
+                             (concat (cond-> subagents-instruction
+                                       (:text on-call) (assoc 0 subagents-on-call-first-line))
                                      [(spawn-section ctx resolved)]
                                      agent-sections [combine-section (:text on-call)]))
        :missing (vec (concat missing (:missing on-call)))

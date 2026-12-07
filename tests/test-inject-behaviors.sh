@@ -1304,11 +1304,12 @@ OUT=$(invoke "#:a:challenge #::a+b:diff #::b+a:deep #::c:all" | context_of)
 ERR=$(cat "$STDERR_FILE")
 assert_contains "$OUT" "# #deep — Deep" && \
   assert_not_contains "$OUT" "<agent name=\"c\">" && \
-  assert_contains "$ERR" "Ignored agent c: no known behavior" && pass
+  assert_contains "$ERR" "Ignored #::c:all: agent c has no known behavior" && pass
 
 run_test "tagged_agent_outside_group_is_on_call"
 OUT=$(invoke "#:a:challenge #:b:steel-man #::a:diff" | context_of)
-assert_contains "$OUT" "<on-call>"$'\n'"You may also spawn the agents below as subagents, at your own judgement, for this prompt" && \
+assert_contains "$OUT" "<subagents>"$'\n'"For this prompt only: spawn each agent below, except those inside <on-call>, as a subagent" && \
+  assert_contains "$OUT" "<on-call>"$'\n'"You may also spawn the agents below as subagents, at your own judgement, for this prompt" && \
   assert_contains "$OUT" "<agent name=\"b\">" && \
   assert_contains "$OUT" "</on-call>"$'\n'"</subagents>" && \
   assert_contains "$(cat "$STDERR_FILE")" "On call: b" && pass
@@ -1372,7 +1373,7 @@ assert_not_contains "$OUT" "spawn each agent below as a subagent" && \
   assert_contains "$OUT" "<combine agents=\"r1 r2\">" && \
   assert_contains "$OUT" "# #diff — Diff" && \
   assert_contains "$ERR" "On call: x" && \
-  assert_contains "$ERR" "Ignored agent y: no known behavior" && \
+  assert_contains "$ERR" "Ignored #::y+z:all: agents y, z have no known behavior" && \
   assert_not_contains "$ERR" "On call: #::y+z:all" && pass
 
 run_test "one_pipeline_per_prompt"
@@ -1547,6 +1548,12 @@ assert_not_contains "$OUT" "<on-call>" && \
   assert_contains "$ERR" "Ignored agent x: no known behavior" && \
   assert_contains "$ERR" "Unknown behaviors: x:#nope" && \
   assert_not_contains "$ERR" "On call" && pass
+
+run_test "bad_tiers_json_is_warned_once_per_prompt"
+write_tiers 'nope'
+invoke "#>Code,@opus #:x:deep,@opus" > /dev/null
+assert_eq "$(grep -c 'not a valid tiers config' "$STDERR_FILE")" "1" && pass
+rm -f "$TIERS_JSON"
 
 run_test "explain_names_on_call_and_prints_no_notice"
 OUT=$(invoke "#EXPLAIN #>Code #:edges:boundary" | context_of)
