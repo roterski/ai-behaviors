@@ -21,6 +21,7 @@ ON_CALL_SPAWN_INSTRUCTION="When you spawn one below, spawn it as listed: a subag
 After spawning one, write its report line: the text after \"report:\"."
 
 TIERS_LOADED=""
+SPAWN_WARNED=""   # the tiers.json problem was printed: once per prompt
 TIERS_LIST=""     # tier names, one per line, strongest first
 TIERS_DEFAULT=""
 TIERS_MAP=""      # "tier<TAB>model" per line, for TIERS_HOST
@@ -113,7 +114,6 @@ tiers_begin() {
   SPAWN_LINES=""
   SPAWN_TIERED=""
   SPAWN_STALE=""
-  SPAWN_WARNED=""
 }
 
 # Split a space-separated tag list $1 into SPLIT_TAGS (behaviors, deduped) and
