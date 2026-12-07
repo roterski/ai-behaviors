@@ -46,6 +46,9 @@
 (def subagents-explain-instruction
   "If an <explain-subagents> section is present, also explain what each agent's behaviors make it do, and what the combine step does with their outputs.")
 
+(def on-call-explain-instruction
+  "If that section holds an <on-call> section, also explain which agents and groups are on call: the main agent spawns them only at its own judgement, and reports whether it did.")
+
 (def pipeline-explain-instruction
   "If an <explain-pipeline> section is present, also explain the order of its stages, what each stage's behaviors make it do, what passes from one stage to the next, when it loops and stops, and when it pauses for the user.")
 
@@ -215,60 +218,89 @@
           {}
           agent-tokens))
 
+(defn- group-key
+  "a+b+a -> [\"a\" \"b\"]: a group's agent names, deduplicated, in order."
+  [names]
+  (vec (distinct (remove str/blank? (str/split names #"\+")))))
+
+(defn- combinator-groups
+  "The prompt's `#::` tokens, one entry per agent set, in order of the set's
+  first token: {:token \"#::a+b:diff\" :names [\"a\" \"b\"] :tags [...]}, with
+  :token the set's first token and :tags every token's tags over the set."
+  [prompt]
+  (reduce (fn [groups [_ token names tags]]
+            (let [names (group-key names)
+                  same-set (first (keep-indexed (fn [i {other :names}]
+                                                  (when (= (set names) (set other)) i))
+                                                groups))]
+              (if same-set
+                (update-in groups [same-set :tags] into (comma-tags tags))
+                (conj groups {:token token :names names :tags (comma-tags tags)}))))
+          []
+          (re-seq combinator-token-pattern prompt)))
+
+(defn- tagged-agent
+  "Agent `name` with its tags from `agent-tags` (see `agent-token-tags`) and
+  their `@x` references split off as :models."
+  [agent-tags name]
+  (assoc (split-model-refs (get agent-tags name [])) :name name))
+
+(defn- on-call-units
+  "The units the main agent may spawn at its own judgement: `agent-names` that
+  no group in `groups` holds, then `groups`, each merged by its tags (default
+  #all). An agent in an on-call group is on call only as part of it.
+
+    {:agents [{:name \"x\" :tags [...]} ...]
+     :groups [{:token \"#::y+z:all\" :agents [...] :tags [\"#all\"]} ...]}"
+  [agent-tags agent-names groups]
+  (let [in-group (set (mapcat :names groups))]
+    {:agents (vec (for [n agent-names :when (not (in-group n))] (tagged-agent agent-tags n)))
+     :groups (vec (for [{:keys [token names tags]} groups
+                        :let [{:keys [tags models]} (split-model-refs tags)]]
+                    (cond-> {:token token
+                             :agents (mapv #(tagged-agent agent-tags %) names)
+                             :tags (if (seq tags) tags ["#all"])}
+                      models (assoc :models models))))}))
+
 (defn parse-subagents
   "Agent and combinator tokens in `prompt`, or nil when it has none:
 
     {:agents  [{:name \"a\" :tags [\"#challenge\"]} ...]  ; spawn order
      :combine {:agents [\"a\" \"b\"] :tags [\"#diff\"]}
-     :ignored [\"#::c:all\" ...]                         ; combinators over another set
-     :ungrouped [\"d\" ...]}                             ; tagged, outside the group
+     :on-call {:agents [...] :groups [...]}}          ; see `on-call-units`
 
   Each agent and the combine group also carry `:models`, the `@x` references
   in their tag lists (only an agent's first one counts; a combinator's none).
 
   Agents come in order of their first `#:` token, then agents named only by the
-  combinator, which get no tags. Repeated tokens for one agent accumulate. One
-  combine group per prompt: the first combinator fixes its agent set, later ones
-  over the same set add tags, ones over another set land in `:ignored`. Only the
-  group is spawned: a tagged agent outside it lands in `:ungrouped`. Without a
-  combinator, `#all` merges every agent."
+  combinator, which get no tags. Repeated tokens for one agent accumulate. The
+  first combinator fixes the group that is spawned, and later ones over the
+  same set add tags. A combinator over another set is an on-call group, and a
+  tagged agent outside the spawned group is on call. Without a combinator,
+  `#all` merges every agent, and nothing is on call."
   [prompt]
   (let [prompt (or prompt "")
         agent-tokens (re-seq agent-token-pattern prompt)
         agent-tags (agent-token-tags agent-tokens)
-        {:keys [combine ignored]}
-        (reduce (fn [acc [_ token names tags]]
-                  (let [names (vec (distinct (str/split names #"\+")))
-                        group (:combine acc)]
-                    (cond
-                      (nil? group)
-                      (assoc acc :combine {:agents names :tags (comma-tags tags)})
-
-                      (= (set names) (set (:agents group)))
-                      (update-in acc [:combine :tags] into (comma-tags tags))
-
-                      :else
-                      (update acc :ignored conj token))))
-                {:combine nil :ignored []}
-                (re-seq combinator-token-pattern prompt))
-        all-names (distinct (concat (map second agent-tokens) (:agents combine)))
-        grouped? (if combine (set (:agents combine)) (constantly true))
+        [combine & other-groups] (combinator-groups prompt)
+        all-names (distinct (concat (map second agent-tokens) (:names combine)))
+        grouped? (if combine (set (:names combine)) (constantly true))
         names (filter grouped? all-names)]
     (when (seq all-names)
-      {:agents (vec (for [n names] (assoc (split-model-refs (get agent-tags n [])) :name n)))
+      {:agents (mapv #(tagged-agent agent-tags %) names)
        :combine (if combine
                   (let [{:keys [tags models]} (split-model-refs (:tags combine))]
-                    (cond-> (assoc combine :tags (if (seq tags) tags ["#all"]))
+                    (cond-> {:agents (:names combine) :tags (if (seq tags) tags ["#all"])}
                       models (assoc :models models)))
                   {:agents (vec names) :tags ["#all"]})
-       :ignored ignored
-       :ungrouped (vec (remove grouped? all-names))})))
+       :on-call (on-call-units agent-tags (remove grouped? all-names) (vec other-groups))})))
 
 ;; --- Pipeline tokens --------------------------------------------------------
 ;; `#>A>B>C*N` runs stages A, B and C in order, each a fresh subagent fed the
 ;; previous stage's output; `*N` loops (see `pipeline-context`). One-shot like
 ;; the subagent tokens: `#>` never matches `hashtag-pattern`. With a `#>` token
-;; in the prompt, `#:` and `#::` tokens only define its stages.
+;; in the prompt, `#:` and `#::` tokens define its stages; those it doesn't
+;; use are on call.
 
 (def pipeline-token-pattern
   #"(?m)(?:^|\s)(#>((?:,|\+|>|@[a-zA-Z0-9_~/.-]*[a-zA-Z0-9_]|[=a-zA-Z0-9_-])+)(\*(\d*))?)")
@@ -278,11 +310,6 @@
   3)
 
 (def max-pipeline-cap 999)
-
-(defn- group-key
-  "a+b+a -> [\"a\" \"b\"]: a group's agent names, deduplicated, in order."
-  [names]
-  (vec (distinct (remove str/blank? (str/split names #"\+")))))
 
 (defn- stage-label
   "A tag-list stage's label: its spec without `@x` items (`Test,@cheap` -> `Test`)."
@@ -300,13 +327,13 @@
      :cap 2                     ; nil: one pass; `*` alone: default-pipeline-cap;
                                 ; `pipeline-context` refuses one outside 1..max-pipeline-cap
      :ignored [\"#>…\"]          ; later pipeline tokens: one pipeline per prompt
-     :unused-agents [\"x\"]      ; `#:` agents no stage names
-     :unused-groups [\"#::…\"]}  ; `#::` tokens over a set no group stage has
+     :on-call {:agents [...] :groups [...]}}  ; see `on-call-units`
 
   A stage equal to a `#:` name is that agent. A stage with `+` is a group of
   agents, tagless when they have no `#:` token, merged by the tags of every
   `#::` token over the same agent set, else `#all`. Anything else is a comma
-  list of tags."
+  list of tags. A `#::` token over a set no group stage has is an on-call
+  group, and a `#:` agent no stage names is on call."
   [prompt]
   (let [prompt (or prompt "")
         [first-match & later] (re-seq pipeline-token-pattern prompt)]
@@ -315,17 +342,16 @@
             agent-tokens (re-seq agent-token-pattern prompt)
             agent-tags (agent-token-tags agent-tokens)
             agent-names (distinct (map second agent-tokens))
-            combinators (for [[_ tok names tags] (re-seq combinator-token-pattern prompt)]
-                          {:token tok :key (set (group-key names)) :tags (comma-tags tags)})
-            agent-of (fn [name] (assoc (split-model-refs (get agent-tags name [])) :name name))
+            groups (combinator-groups prompt)
+            agent-of #(tagged-agent agent-tags %)
             stages (vec (for [spec (str/split stage-specs #">")
                               :when (not (str/blank? spec))]
                           (cond
                             (str/includes? spec "+")
                             (let [names (group-key spec)
-                                  merge-tags (into [] (comp (filter #(= (set names) (:key %)))
+                                  merge-tags (into [] (comp (filter #(= (set names) (set (:names %))))
                                                             (mapcat :tags))
-                                                   combinators)]
+                                                   groups)]
                               (let [{:keys [tags models]} (split-model-refs merge-tags)]
                                 (cond-> {:label spec :kind :group
                                          :agents (mapv agent-of names)
@@ -350,10 +376,9 @@
                       (> (count digits) 3) (inc max-pipeline-cap)
                       :else (parse-long digits)))
          :ignored (mapv second later)
-         :unused-agents (vec (remove staged-names agent-names))
-         :unused-groups (vec (for [{:keys [token key]} combinators
-                                   :when (not (contains? group-keys key))]
-                               token))}))))
+         :on-call (on-call-units agent-tags
+                           (remove staged-names agent-names)
+                           (vec (remove #(contains? group-keys (set (:names %))) groups)))}))))
 
 ;; --- Expansion --------------------------------------------------------------
 
@@ -609,6 +634,11 @@
   ["Spawn each one below as listed: a subagent type is one of your agent types; a model goes in your spawn call's model parameter. Never use a read-only agent type for these."
    "After spawning, write each one's report line: the text after \"report:\"."])
 
+(def on-call-spawn-instruction
+  "`spawn-instruction` for units the main agent may or may not spawn."
+  ["When you spawn one below, spawn it as listed: a subagent type is one of your agent types; a model goes in your spawn call's model parameter. Never use a read-only agent type for these."
+   "After spawning one, write its report line: the text after \"report:\"."])
+
 (def tier-agent-marker
   "The line ./tiers-sync writes into every tier agent it generates."
   "# generated by ai-behaviors ./tiers-sync from tiers.json; edits are overwritten")
@@ -745,29 +775,137 @@
      :warnings (vec (concat extra unknown))}))
 
 (defn- spawn-section
-  "The <spawn> section for `resolved` units (from `resolve-spawn`), or nil when
-  no tier or @x applies to any of them: then the block reads as it did before
+  "The <spawn> section for `resolved` units (from `resolve-spawn`), read
+  through `instruction` lines (default `spawn-instruction`), or nil when no
+  tier or @x applies to any of them: then the block reads as it did before
   model tiers existed."
-  [{:keys [host]} resolved]
-  (when (some :tiered? resolved)
-    (let [stale (distinct (keep :stale resolved))]
-      (tagged-section "<spawn>" "</spawn>"
-                      (concat spawn-instruction
-                              (map :line resolved)
-                              (when (seq stale)
-                                [(str "Tier agents missing or out of date on " host ": "
-                                      (str/join " " stale)
-                                      ". Tell the user to run ./tiers-sync in the ai-behaviors repo.")]))))))
+  ([ctx resolved] (spawn-section ctx resolved spawn-instruction))
+  ([{:keys [host]} resolved instruction]
+   (when (some :tiered? resolved)
+     (let [stale (distinct (keep :stale resolved))]
+       (tagged-section "<spawn>" "</spawn>"
+                       (concat instruction
+                               (map :line resolved)
+                               (when (seq stale)
+                                 [(str "Tier agents missing or out of date on " host ": "
+                                       (str/join " " stale)
+                                       ". Tell the user to run ./tiers-sync in the ai-behaviors repo.")])))))))
 
-(defn- warned
-  "`result` without an empty :warnings."
+(defn- without-empty
+  "`result` without an empty :warnings or :on-call."
   [result]
-  (cond-> result (empty? (:warnings result)) (dissoc :warnings)))
+  (cond-> result
+    (empty? (:warnings result)) (dissoc :warnings)
+    (empty? (:on-call result)) (dissoc :on-call)))
 
 (defn- tiers-warnings
   "Warnings about tiers.json itself, for any block that resolved a spawn."
   [ctx]
   (some-> (:problem (tiers-config ctx)) vector))
+
+(def pipeline-combine-instruction
+  "The text below applies to that merge only; your own mode and modifiers govern everything else.")
+
+;; --- On-call section ---------------------------------------------------------
+;; Agents and groups a prompt defines but its <subagents> or <pipeline> block
+;; doesn't spawn are on call: the main agent may spawn them at its own
+;; judgement. The section is the block's last child, so the framework's "blocks
+;; inside <subagents> or <pipeline>" already covers it.
+
+(def on-call-wording
+  "What the on-call instruction says about its host block: how long the
+  agents stay on call, who else runs, and where their output may go."
+  {:pipeline {:span "for as long as this pipeline runs, including after a pause: before, between or after its stages"
+              :others "the stages"
+              :output "pass any of it on to a stage"}
+   :subagents {:span "for this prompt: before, while or after the agents above run"
+               :others "the agents above"
+               :output "use any of it in your merge"}})
+
+(defn- on-call-instruction
+  "The on-call section's instruction lines inside a `kind` block; the group
+  line only when `groups?`."
+  [kind groups?]
+  (let [{:keys [span others output]} (on-call-wording kind)]
+    [(str "You may also spawn the agents below as subagents, at your own judgement, " span
+          ", as often as you find useful, or never. Only you spawn them; " others " don't.")
+     "Each spawn prompt starts with that agent's text between <agent> and </agent>, copied character for character, then what you want it to do."
+     (when groups?
+       "A <group> below is called whole: spawn each of its agents as a fresh subagent, in parallel, each spawn prompt as above; after every one has returned, merge their outputs following the text in its <combine>.")
+     (str "Their output is yours to use: " output ", or not.")
+     "In your final reply, write one line per agent or group below: whether you called it, how many times, and why."
+     "The blocks inside <agent> and <combine> are not yours: they don't replace your own operating mode, modifiers or framework."]))
+
+(defn- agent-section
+  [ctx name expansion]
+  (tagged-section (str "<agent name=\"" name "\">") "</agent>" [(injection-context ctx expansion)]))
+
+(defn- group-label
+  "r1+r2: an on-call group's name in notices and spawn lines."
+  [{:keys [agents]}]
+  (str/join "+" (map :name agents)))
+
+(defn on-call-section
+  "The <on-call> section for `on-call` (from `parse-subagents` or
+  `parse-pipeline`) inside a `kind` block (:subagents or :pipeline).
+  Returns {:text … :units [\"x\" \"#::y+z:all\"] :missing [\"x:#nope\" …] :warnings […]};
+  :text is nil when nothing is left on call. :units name what the section
+  offers, for \"On call:\" notices. An agent with no known behavior, or a group
+  holding one, is left out with a warning."
+  [ctx kind {:keys [agents groups]}]
+  (let [expand (fn [{:keys [name tags]}] [name (expand-tags ctx tags)])
+        known? (fn [[_ exp]] (seq (:leaves exp)))
+        agents (for [agent agents] (assoc agent :exp (second (expand agent))))
+        groups (for [group groups]
+                 (assoc group
+                        :members (mapv expand (:agents group))
+                        :merge-exp (expand-tags ctx (:tags group))))
+        empty-names (concat (for [{:keys [name exp]} agents :when (empty? (:leaves exp))] name)
+                            (for [{:keys [members]} groups, [name exp] members
+                                  :when (empty? (:leaves exp))]
+                              name))
+        missing (concat (for [{:keys [name exp]} agents, tag (:missing exp)] (str name ":" tag))
+                        (mapcat (fn [{:keys [members merge-exp] :as group}]
+                                  (concat (for [[name exp] members, tag (:missing exp)] (str name ":" tag))
+                                          (for [tag (:missing merge-exp)]
+                                            (str (group-label group) ":combine:" tag))))
+                                groups))
+        agents (filter #(seq (:leaves (:exp %))) agents)
+        groups (filter #(every? known? (:members %)) groups)
+        resolved (vec (concat (for [{:keys [name tags models exp]} agents]
+                                (resolve-spawn ctx name tags (:leaves exp) models))
+                              (for [{:keys [agents members] :as group} groups
+                                    [{:keys [name tags models]} [_ exp]] (map vector agents members)]
+                                (resolve-spawn ctx (str name " (" (group-label group) ")")
+                                               tags (:leaves exp) models))))
+        group-section (fn [{:keys [members merge-exp] :as group}]
+                        (let [names (str/join " " (map first members))]
+                          (tagged-section
+                           (str "<group agents=\"" names "\">") "</group>"
+                           (concat (for [[name exp] members] (agent-section ctx name exp))
+                                   [(tagged-section (str "<combine agents=\"" names "\">") "</combine>"
+                                                    [pipeline-combine-instruction
+                                                     (behavior-blocks ctx merge-exp)])]))))]
+    {:text (when (or (seq agents) (seq groups))
+             (tagged-section "<on-call>" "</on-call>"
+                             (concat (on-call-instruction kind (seq groups))
+                                     [(spawn-section ctx resolved on-call-spawn-instruction)]
+                                     (for [{:keys [name exp]} agents] (agent-section ctx name exp))
+                                     (map group-section groups))))
+     :units (vec (concat (map :name agents) (map :token groups)))
+     :missing (vec missing)
+     :warnings (vec (concat (when (some :tiered? resolved) (tiers-warnings ctx))
+                            (mapcat :warnings resolved)
+                            (for [name (distinct empty-names)]
+                              (str "Ignored agent " name ": no known behavior"))
+                            (for [{:keys [models] :as group} groups :when (seq models)]
+                              (str (group-label group) ":combine: @" (str/join ", @" models)
+                                   " ignored; the merge runs in the main agent"))))}))
+
+(defn on-call-notices
+  "One \"On call: x\" line per unit `on-call-section` offered."
+  [units]
+  (mapv #(str "On call: " %) units))
 
 (defn subagents-context
   "The <subagents> block for `subagents` (from `parse-subagents`), or nil.
@@ -775,10 +913,12 @@
   Each agent's text is the injection its own tags would get as a main agent,
   framework included; the combine step gets the behavior blocks only, since
   the framework's \"apply to all responses\" would contradict its scope.
-  Returns {:text … :missing [\"a:#nope\" …] :warnings […]}."
-  [ctx {:keys [agents combine] :as subagents}]
+  Agents on call get the block's last section (see `on-call-section`).
+  Returns {:text … :missing [\"a:#nope\" …] :warnings […] :on-call [\"c\" …]}."
+  [ctx {:keys [agents combine on-call] :as subagents}]
   (when subagents
-    (let [expanded (for [{:keys [name tags]} agents]
+    (let [on-call (on-call-section ctx :subagents on-call)
+          expanded (for [{:keys [name tags]} agents]
                      [name (expand-tags ctx tags)])
           resolved (mapv (fn [{:keys [name tags models]} [_ exp]]
                            (resolve-spawn ctx name tags (:leaves exp) models))
@@ -793,17 +933,20 @@
                            (str "<combine agents=\"" (str/join " " (:agents combine)) "\">")
                            "</combine>"
                            (concat combine-instruction [(behavior-blocks ctx combine-exp)]))]
-      (warned
+      (without-empty
        {:text (tagged-section "<subagents>" "</subagents>"
                              (concat subagents-instruction
                                      [(spawn-section ctx resolved)]
-                                     agent-sections [combine-section]))
-       :missing (vec missing)
-       :warnings (vec (concat (when (some :tiered? resolved) (tiers-warnings ctx))
-                              (mapcat :warnings resolved)
-                              (when (seq (:models combine))
-                                [(str "combine: @" (str/join ", @" (:models combine))
-                                      " ignored; the merge runs in the main agent")])))}))))
+                                     agent-sections [combine-section (:text on-call)]))
+       :missing (vec (concat missing (:missing on-call)))
+       :on-call (:units on-call)
+       :warnings (vec (distinct
+                       (concat (when (some :tiered? resolved) (tiers-warnings ctx))
+                               (mapcat :warnings resolved)
+                               (when (seq (:models combine))
+                                 [(str "combine: @" (str/join ", @" (:models combine))
+                                       " ignored; the merge runs in the main agent")])
+                               (:warnings on-call))))}))))
 
 (def pipeline-instruction
   ["For this prompt only: run the stages below in order, each as a fresh subagent, one at a time: start a stage only after the previous one has returned. A later prompt runs a pipeline only through its own #> token."
@@ -814,9 +957,6 @@
 
 (def pipeline-ownership-instruction
   "The blocks inside <stage> are not yours: they don't replace your own operating mode, modifiers or framework.")
-
-(def pipeline-combine-instruction
-  "The text below applies to that merge only; your own mode and modifiers govern everything else.")
 
 (def checker-tag
   "The behavior whose blocking labels stop a pipeline's loop and pause it."
@@ -859,8 +999,10 @@
   subagent's is; a group stage holds an <agent> per member and a <combine>
   with behavior blocks only. The checker is the first stage with a member
   carrying `checker-tag`: it counts the loop's runs and stops it when clean.
-  Every stage carrying `checker-tag` may pause for the user."
-  [ctx {:keys [stages cap] :as pipeline}]
+  Every stage carrying `checker-tag` may pause for the user. Agents and
+  groups no stage uses get the block's last section (see `on-call-section`);
+  :on-call names them."
+  [ctx {:keys [stages cap on-call] :as pipeline}]
   (when pipeline
     (let [expanded (vec (map-indexed
                          (fn [i {:keys [kind tags agents merge-tags] :as stage}]
@@ -903,6 +1045,7 @@
                                (resolve-spawn ctx (if (= kind :group) (str name " (stage " n ")") (str "stage " n))
                                               member-tags (:leaves exp) member-models))))
           resolved (when-not problem (spawn-units))
+          on-call (when-not problem (on-call-section ctx :pipeline on-call))
           stage-section (fn [{:keys [n label kind units merge-exp agents]}]
                           (tagged-section
                            (str "<stage n=\"" n "\" name=\"" label "\">") "</stage>"
@@ -915,7 +1058,7 @@
                                        "</combine>"
                                        [pipeline-combine-instruction (behavior-blocks ctx merge-exp)])])
                              [(injection-context ctx (second (first units)))])))]
-      (warned
+      (without-empty
        {:text (when-not problem
                (tagged-section "<pipeline>" "</pipeline>"
                                (concat pipeline-instruction
@@ -924,14 +1067,18 @@
                                         (pipeline-decision-line checker)
                                         pipeline-ownership-instruction
                                         (spawn-section ctx resolved)]
-                                       (map stage-section expanded))))
-       :missing missing
+                                       (map stage-section expanded)
+                                       [(:text on-call)])))
+       :missing (vec (concat missing (:missing on-call)))
        :problem problem
-       :warnings (vec (concat (when (some :tiered? resolved) (tiers-warnings ctx))
-                              (mapcat :warnings resolved)
-                              (for [{:keys [n merge-models]} expanded :when (seq merge-models)]
-                                (str "stage" n ":combine: @" (str/join ", @" merge-models)
-                                     " ignored; the merge runs in the main agent"))))}))))
+       :on-call (:units on-call)
+       :warnings (vec (distinct
+                       (concat (when (some :tiered? resolved) (tiers-warnings ctx))
+                               (mapcat :warnings resolved)
+                               (for [{:keys [n merge-models]} expanded :when (seq merge-models)]
+                                 (str "stage" n ":combine: @" (str/join ", @" merge-models)
+                                      " ignored; the merge runs in the main agent"))
+                               (:warnings on-call))))}))))
 
 (defn orchestration-context
   "The one-shot block `prompt`'s tokens ask for, tagged with its kind, or nil:
@@ -986,7 +1133,7 @@
   `orchestration` is `orchestration-context`'s result, whose block is explained
   alongside, or nil. Returns nil when there is nothing to explain."
   ([ctx tags] (explain-context ctx tags nil))
-  ([ctx tags {block :text kind :kind :as _orchestration}]
+  ([ctx tags {block :text kind :kind on-call :on-call :as _orchestration}]
    (let [tags (if (string? tags) (split-tags tags) tags)
          [block-instruction block-section] (case kind
                                              :pipeline [pipeline-explain-instruction "explain-pipeline"]
@@ -1038,6 +1185,7 @@
             (str/join "\n" explain-instruction-body)
             (when dropped-section (str "\n" dropped-instruction))
             (when block (str "\n" block-instruction))
+            (when (and block (seq on-call)) (str "\n" on-call-explain-instruction))
             "\n\n"
             (str/join "\n" explain-sections)
             "\n</explain-instruction>\n"

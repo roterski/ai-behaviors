@@ -48,7 +48,21 @@
    "#>Test>Review #>Code" "#:x:deep #::y+z:all #>Test>Review" "#:a:challenge #>Test"
    "#>Test>nope" "#>Test>a+b" "#:r1:challenge #>Test>r1+r2" "#>Test*0" "#>Test*1000" "#>>" "x#>Test https://x.com#>Test"
    "#>Test>Review\n#>Code" "#EXPLAIN #>Test>Review*2" "#EXPLAIN #Spike #>Test>r1+r2"
-   "#EXPLAIN #>Test>nope"])
+   "#EXPLAIN #>Test>nope"
+   ;; on call: #: agents and #:: sets the block doesn't spawn
+   "#>Code>Review #:edges:boundary" "#>Code>Review #:guide:=tour"
+   "#>Code>Test #:r1:Review,challenge #:r2:Review,steel-man #::r1+r2:diff"
+   "#:a:challenge #:b:steel-man #:c:deep #::a+b:diff"
+   "#:a:challenge #:b:steel-man #:c:deep #::a+b:diff #::b+c:all"
+   "#:a:challenge #:b:steel-man #:c:deep #::a+b:diff #::c+b:deep #::b+c:zz"
+   "#>Code #:x:nope" "#>Code #:x:deep,nope #::y+z:all"
+   "#EXPLAIN #>Code #:edges:boundary" "#EXPLAIN #:a:challenge #:b:deep #::a:all"])
+
+(defn- on-call?
+  "Does `prompt` put an agent or group on call? The ECA hook keeps ignoring
+  those (README, ECA), so parity skips it for them."
+  [ctx prompt]
+  (boolean (seq (:on-call (core/orchestration-context ctx prompt)))))
 
 (defn- hook-context
   "additionalContext from hook `script` fed `payload`, with a fresh HOME and XDG dir."
@@ -84,9 +98,10 @@
             (is (= expected (hook-context "inject-behaviors.sh"
                                           {:prompt prompt :session_id "parity" :cwd repo-dir}))
                 "Claude Code hook")
-            (is (= expected (hook-context "eca-inject-behaviors.sh"
-                                          {:prompt prompt :chat_id "parity" :workspaces [repo-dir]}))
-                "ECA hook"))))
+            (when-not (on-call? ctx prompt)
+              (is (= expected (hook-context "eca-inject-behaviors.sh"
+                                            {:prompt prompt :chat_id "parity" :workspaces [repo-dir]}))
+                  "ECA hook")))))
       (finally (fs/delete-tree home)))))
 
 (defn- hook-second-turn
@@ -187,7 +202,10 @@
    "#:a:Review,@cheap,@strong #::a:diff,@x" "#:a:deep #::a+b:@x" "#:a:=test,=code"
    "#>Test>Review>Code*" "#>Test,@cheap>r1+r2>Code,@fable #:r1:Review,@strong #:r2:challenge #::r1+r2:diff,@q"
    "#>@strong>Code" "#Code #:a:Review" "#EXPLAIN #>Test>Review" "#:a:challenge"
-   "#:a:Code,@claude-opus-5-5" "#>Test,@gpt-5>Review*2"])
+   "#:a:Code,@claude-opus-5-5" "#>Test,@gpt-5>Review*2"
+   ;; on call: its own <spawn>
+   "#>Code #:x:deep,@strong" "#>Code #::a+b:diff,@strong #:a:challenge #:b:Review"
+   "#:a:challenge #:b:Code #::a:all"])
 
 (defn- tier-home!
   "A fresh HOME whose tiers.json maps strong and cheap for claude-code, strong
@@ -231,15 +249,17 @@
           (is (= (core-context cc prompt)
                  (hook-context-in home "inject-behaviors.sh" {:prompt prompt :session_id (str "tier" i) :cwd repo-dir}))
               "Claude Code hook")
-          (is (= (core-context eca prompt)
-                 (hook-context-in home "eca-inject-behaviors.sh" {:prompt prompt :chat_id (str "tier" i) :workspaces [repo-dir]}))
-              "ECA hook")))
+          (when-not (on-call? eca prompt)
+            (is (= (core-context eca prompt)
+                   (hook-context-in home "eca-inject-behaviors.sh" {:prompt prompt :chat_id (str "tier" i) :workspaces [repo-dir]}))
+                "ECA hook"))))
       (testing "the fixture exercises every kind of spawn line"
         (let [all (str/join "\n" (map #(core-context cc %) tier-prompts))]
           (doseq [s ["subagent type aib-strong" "general full-tool subagent with model opus"
                      "is not a tier, and claude-code takes only" "from default" "from #=review"
                      "Tier agents missing or out of date on claude-code: aib-cheap."
-                     "(from #=code; @claude-opus-5-5 is not a tier" "Stage 2 (Review) runs at most 2 times"]]
+                     "(from #=code; @claude-opus-5-5 is not a tier" "Stage 2 (Review) runs at most 2 times"
+                     "When you spawn one below" "- b (a+b): subagent type aib-strong"]]
             (is (str/includes? all s) s)))
         (is (str/includes? (core-context eca "#:a:Review,@cheap") "tier cheap from @cheap is not mapped for eca")))
       (finally (fs/delete-tree home)))))

@@ -125,6 +125,14 @@
       (testing "exit 0, empty stdout when there is nothing to inject"
         (run-main state-dir (req "#CLEAR"))
         (is (= {:exit 0 :out "" :err ""} (run-main state-dir (req "carry on")))))
+      (testing "exit 0, stderr holds one On call line per on-call unit"
+        (let [{:keys [exit out err]} (run-main state-dir (req "#>Code>Review #:edges:boundary #:r1:challenge #:r2:steel-man #::r1+r2:diff fix it"))]
+          (is (zero? exit))
+          (is (str/includes? out "<on-call>"))
+          (is (= "On call: edges\nOn call: #::r1+r2:diff\n" err))))
+      (testing "no On call line when nothing is on call, nor for #EXPLAIN"
+        (is (= "" (:err (run-main state-dir (req "#:a:challenge #>Code>a")))))
+        (is (= "" (:err (run-main state-dir (req "#EXPLAIN #>Code #:edges:boundary"))))))
       (testing "bad input is refused"
         (is (= 1 (:exit (run-main state-dir "not json"))))
         (is (= 1 (:exit (run-main state-dir "[1]"))))

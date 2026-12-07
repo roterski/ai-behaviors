@@ -1304,13 +1304,14 @@ OUT=$(invoke "#:a:challenge #::a+b:diff #::b+a:deep #::c:all" | context_of)
 ERR=$(cat "$STDERR_FILE")
 assert_contains "$OUT" "# #deep — Deep" && \
   assert_not_contains "$OUT" "<agent name=\"c\">" && \
-  assert_contains "$ERR" "Ignored #::c:all: one combine group per prompt" && pass
+  assert_contains "$ERR" "Ignored agent c: no known behavior" && pass
 
-run_test "tagged_agent_outside_group_is_not_spawned"
+run_test "tagged_agent_outside_group_is_on_call"
 OUT=$(invoke "#:a:challenge #:b:steel-man #::a:diff" | context_of)
-assert_not_contains "$OUT" "<agent name=\"b\">" && \
-  assert_contains "$OUT" "<agent name=\"a\">" && \
-  assert_contains "$(cat "$STDERR_FILE")" "Ignored agent b: not in the combine group" && pass
+assert_contains "$OUT" "<on-call>"$'\n'"You may also spawn the agents below as subagents, at your own judgement, for this prompt" && \
+  assert_contains "$OUT" "<agent name=\"b\">" && \
+  assert_contains "$OUT" "</on-call>"$'\n'"</subagents>" && \
+  assert_contains "$(cat "$STDERR_FILE")" "On call: b" && pass
 
 run_test "framework_excludes_nested_blocks"
 OUT=$(invoke "#=code #:a:=frame" | context_of)
@@ -1370,8 +1371,9 @@ ERR=$(cat "$STDERR_FILE")
 assert_not_contains "$OUT" "spawn each agent below as a subagent" && \
   assert_contains "$OUT" "<combine agents=\"r1 r2\">" && \
   assert_contains "$OUT" "# #diff — Diff" && \
-  assert_contains "$ERR" "Ignored agent x: not in the pipeline" && \
-  assert_contains "$ERR" "Ignored #::y+z:all: not in the pipeline" && pass
+  assert_contains "$ERR" "On call: x" && \
+  assert_contains "$ERR" "Ignored agent y: no known behavior" && \
+  assert_not_contains "$ERR" "On call: #::y+z:all" && pass
 
 run_test "one_pipeline_per_prompt"
 OUT=$(invoke "#>Test>Review #>Code" | context_of)
@@ -1510,6 +1512,57 @@ OUT=$(invoke "#:a:Code,@opus" | context_of)
 assert_contains "$(cat "$STDERR_FILE")" "not a valid tiers config" && \
   assert_not_contains "$OUT" "aib-" && pass
 rm -f "$TIERS_JSON"
+
+# === On call ===
+
+run_test "pipeline_agent_no_stage_names_is_on_call"
+OUT=$(invoke "#>Code>Review #:edges:boundary fix bill.py" | context_of)
+ERR=$(cat "$STDERR_FILE")
+assert_contains "$OUT" "</stage>"$'\n'"<on-call>"$'\n'"You may also spawn the agents below as subagents, at your own judgement, for as long as this pipeline runs" && \
+  assert_contains "$OUT" "<agent name=\"edges\">"$'\n'"<behavior-modifiers>" && \
+  assert_contains "$OUT" "</on-call>"$'\n'"</pipeline>" && \
+  assert_not_contains "$OUT" "A <group> below is called whole" && \
+  assert_eq "$ERR" "On call: edges" && pass
+
+run_test "pipeline_unused_combinator_is_on_call_group"
+OUT=$(invoke "#>Code>Test #:r1:Review,challenge #:r2:Review,steel-man #::r1+r2:diff" | context_of)
+ERR=$(cat "$STDERR_FILE")
+assert_contains "$OUT" "A <group> below is called whole" && \
+  assert_contains "$OUT" "<group agents=\"r1 r2\">"$'\n'"<agent name=\"r1\">" && \
+  assert_contains "$OUT" "</combine>"$'\n'"</group>"$'\n'"</on-call>" && \
+  assert_not_contains "$OUT" "<stage n=\"3\"" && \
+  assert_eq "$ERR" "On call: #::r1+r2:diff" && pass
+
+run_test "second_combinator_is_on_call_group"
+OUT=$(invoke "#:a:challenge #:b:steel-man #:c:deep #::a+b:diff #::b+c:all" | context_of)
+assert_contains "$OUT" "<group agents=\"b c\">" && \
+  assert_contains "$(cat "$STDERR_FILE")" "On call: #::b+c:all" && \
+  assert_not_contains "$(cat "$STDERR_FILE")" "On call: c" && pass
+
+run_test "on_call_agent_without_known_behavior_is_left_out"
+OUT=$(invoke "#>Code #:x:nope" | context_of)
+ERR=$(cat "$STDERR_FILE")
+assert_not_contains "$OUT" "<on-call>" && \
+  assert_contains "$OUT" "</pipeline>" && \
+  assert_contains "$ERR" "Ignored agent x: no known behavior" && \
+  assert_contains "$ERR" "Unknown behaviors: x:#nope" && \
+  assert_not_contains "$ERR" "On call" && pass
+
+run_test "explain_names_on_call_and_prints_no_notice"
+OUT=$(invoke "#EXPLAIN #>Code #:edges:boundary" | context_of)
+assert_contains "$OUT" "If that section holds an <on-call> section" && \
+  assert_not_contains "$(cat "$STDERR_FILE")" "On call" && pass
+
+run_test "task_notification_prompt_is_left_alone"
+reset_state
+invoke "#Frame" > /dev/null
+BEFORE=$(cat "$TEST_HOME/.claude/behaviors-state/test-session")
+OUT=$(invoke "  <task-notification>
+<result>Use #Refactor here.</result>
+</task-notification>")
+assert_empty "$OUT" && \
+  assert_eq "$(cat "$TEST_HOME/.claude/behaviors-state/test-session")" "$BEFORE" && pass
+reset_state
 
 # === Summary ===
 
