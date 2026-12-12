@@ -939,7 +939,7 @@ assert_contains "$OUT" "# #html — HTML" && \
   assert_not_contains "$OUT" "htmlChannel.record(id,null)" && \
   assert_contains "$OUT" "Show code changes as diffs, not before/after copies, including edits you propose before applying them" && \
   assert_contains "$OUT" "channel_setup → write the page → check_page → run \`html-channel wait <session>/<page>\` as a background command → give the URL lines html-channel returns in your final message → end the turn" && \
-  assert_contains "$OUT" "except status, notes, *-note, sources, hunks and moot" && \
+  assert_contains "$OUT" "except status, notes, *-note, sources, hunks, moot, asks, condition" && \
   assert_contains "$OUT" "name a hunk by its file and lines, never by its KEY" && \
   assert_contains "$OUT" "stale; name it by its answer and note, don't act on it" && \
   assert_contains "$OUT" "for each repo with overridden=true" && pass
@@ -1028,7 +1028,7 @@ run_test "decision_ready_with_html"
 OUT=$(invoke "#Design #html #decision-ready" | context_of)
 assert_contains "$OUT" "# #decision-ready — Decision-ready" && \
   assert_contains "$OUT" "# #html — HTML" && \
-  assert_contains "$OUT" "Question = each data-decision ID except status, notes, *-note, sources, hunks and moot." && \
+  assert_contains "$OUT" "Question = each data-decision ID except status, notes, *-note, sources, hunks, moot, asks, condition, condition-text and *-confidence." && \
   assert_contains "$OUT" "moot (the page's links that held, recorded on Done): a key ID → another answer made that question moot: name it as moot, not deferred, and don't act on its answer; with a note: ask before acting." && \
   assert_contains "$OUT" "A key ID=VALUE whose option is the answer, or one of its picks → the reader chose an option another answer rules out: ask before acting." && \
   assert_contains "$OUT" "With #decision-ready: links between questions are CONVENTION's Moot section, never page script" && \

@@ -1,0 +1,11 @@
+{:paths ["src"]
+ :deps  {rdf-star/rdf-star-store {:git/url "https://github.com/roterski/rdf-star-store.git"
+                                  :git/sha "3b1ec338bd4c3e0726e6bb07fc6c3fb202ba38f3"}}
+ ;; a dependency's pods aren't loaded for it: declare the tool's, at its version
+ :pods  {replikativ/datahike {:version "0.8.1906"}}
+ :bbin/bin {ai-behaviors-rdf {:main-opts ["-m" "ai-behaviors.rdf.cli"]}}
+ :tasks {test {:doc         "The #rdf tool's tests"
+               :extra-paths ["test"]
+               :requires    ([clojure.test :as t] [ai-behaviors.rdf.draft-test] [ai-behaviors.rdf.session-test])
+               :task        (let [{:keys [fail error]} (t/run-tests 'ai-behaviors.rdf.draft-test 'ai-behaviors.rdf.session-test)]
+                              (System/exit (min 1 (+ fail error))))}}}

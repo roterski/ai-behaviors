@@ -368,7 +368,7 @@ run_test "eca_decision_ready_with_html"
 OUT=$(invoke "#Design #html #decision-ready" | context_of)
 assert_contains "$OUT" "# #decision-ready — Decision-ready" && \
   assert_contains "$OUT" "# #html — HTML" && \
-  assert_contains "$OUT" "sources, hunks and moot." && \
+  assert_contains "$OUT" "sources, hunks, moot, asks, condition, condition-text and *-confidence." && \
   assert_contains "$OUT" "moot (the page's links that held, recorded on Done): a key ID → another answer made that question moot" && \
   assert_contains "$OUT" "With #decision-ready: links between questions are CONVENTION's Moot section, never page script" && \
   assert_contains "$OUT" "With #html: a link that makes a question or option moot is its entry in the page's link list" && \

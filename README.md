@@ -70,6 +70,7 @@ Modes define the interaction loop — who drives, what the LLM produces, and wha
 | `#=drive`    | Pair programming — you steer, LLM types    | small steps                |
 | `#=navigate` | Pair programming — LLM steers, you type    | direction, not code        |
 | `#=record`   | Knowledge needs documenting                | capture, not invent        |
+| `#=curate`   | A session's claims need review             | the user's picks, no code  |
 | `#=mentor`   | You want to learn while building           | explain, never just answer |
 | `#=probe`    | You want to think it through yourself      | questions only             |
 | `#=tour`     | You want to understand existing code       | your model, not changes    |
@@ -228,6 +229,7 @@ Each mode has a capitalized composite that bundles a curated default methodology
 | `#Drive`    | `#=drive #legible #concise`                                                                         |
 | `#Navigate` | `#=navigate #legible #concise`                                                                      |
 | `#Record`   | `#=record #legible #concise`                                                                        |
+| `#Curate`   | `#=curate #provenance #coherence #legible #concise`                                                 |
 | `#Route`    | `#=route #coherence #legible #concise`                                                              |
 
 Stack behaviors on top: `#Debug #deep`, `#Code #subtract`, `#Frame #factor`.
@@ -242,6 +244,7 @@ Output-channel modifiers change where the output goes, not how the LLM thinks. T
 | `#html`    | Questions and output as an interactive [html-channel](https://github.com/roterski/html-channel) page |
 | `#offline` | With `#html`: an offline copy of the page for a reader the server can't reach; answers come back as an `.edn` file |
 | `#finding` | One evidence file per question, one section per mode               |
+| `#rdf`     | Decisions and the LLM's choices as RDF-star claims in the session's stores ([simple-made-automated](https://github.com/roterski/simple-made-automated) conventions); `#=curate` promotes them |
 | `#scratch` | Throwaway code and state in ignored `ai/spike/<slug>/` (`#=spike`) |
 
 ### Meta-Keywords
@@ -429,6 +432,7 @@ From the repo root:
 - `bash tests/test-inject-behaviors.sh` and `bash tests/test-eca-inject-behaviors.sh` — the Claude Code and ECA hooks (need `jq`)
 - `bb test` — the Clojure API and `ai-behaviors.session`, standalone
 - `bb parity` — both hooks inject exactly what `ai-behaviors.core` does, for the shipped behaviors, and the Claude Code hook's reminder matches `core/reminder-context` (needs `bash` and `jq`)
+- `cd rdf && bb test` — `ai-behaviors-rdf`, the tool `#rdf` and `#=curate` run
 - `tests/dogfood/opencode/KEY.md` — a manual run of the opencode plugin: install, injection, stickiness, `#CLEAR`/`#EXPLAIN`, refusal
 - `tests/dogfood/converge/KEY.md` — a manual end-to-end run of `#Collate` → `#Converge` → Crux loop, with planted flaws and pass/fail checks
 - `tests/dogfood/stepback/KEY.md` — a manual run of a stuck session → `#Stepback` → fresh-session handoff, with plants and pass/fail checks

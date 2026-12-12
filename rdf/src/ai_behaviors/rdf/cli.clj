@@ -1,0 +1,80 @@
+(ns ai-behaviors.rdf.cli
+  "ai-behaviors-rdf: #rdf's tool. Run with no arguments for usage."
+  (:require [babashka.pods :as pods]
+            [babashka.process :refer [shell]]
+            [cheshire.core :as json]
+            [clojure.edn :as edn]
+            [clojure.pprint :refer [pprint]]
+            [clojure.string :as str]))
+
+(def usage
+  "Usage: ai-behaviors-rdf <command> …
+
+  draft <session-dir> <page> <answers.json> --model NAME [--by NAME]
+      Drafts the page's answers into <session-dir>/rdf/<page>.draft.edn, from its <page>@<rev>.claims.edn sidecars.
+      answers.json: get_decisions' or html-channel wait's JSON, with done true. --by defaults to git's user.name.
+      Prints what the draft leaves out: deferred, moot, ruled-out, answers for the LLM to add, unlisted answers,
+      proposals' answers and bugs' closings already recorded, and others' claims a closed bug still has.
+  record-page <session-dir> <page>
+      Records the draft, plus <session-dir>/rdf/<page>.additions.edn if it exists, then check!s each store.
+  record-llm <session-dir> <claims.edn> --model NAME
+      Records the LLM's own claims, each stated by NAME ({:entities {kind [...]} :claims {kind [...]}}), then check!s each store.
+  promote <session-store> <project-store> <renames.edn>
+      Copies the names renames.edn maps ({session-name plain-name}) into the project store, under plain names.
+  confirm <store> <claim-name> --by NAME --model MODEL [--confidence low|medium|high] [--basis TEXT]
+      Records NAME's confirmation, given in chat and reported by MODEL, of the claim or rating: a person's reifier
+      on the same triple (R-confirm). A rating's confirmation needs --confidence.
+  record <store> <entries.edn> --model NAME
+      Records the entries ([entry …]) the user directs in review, then check!s the store: changes to recorded
+      entries, and new claims and ratings as NAME's own (origin :llm), for the user to confirm.
+
+  Usages: the project's usages/<kind>.edn, else $SMA_HOME/usages/<kind>.edn.")
+
+(defn- load-datahike!
+  "rdf-star needs the Datahike pod; a dependency's pods aren't loaded for it, so load it unless bb.edn did."
+  []
+  (try (require 'datahike.pod)
+       (catch Exception _ (pods/load-pod 'replikativ/datahike "0.8.1906"))))
+
+(defn- opts [args]
+  (let [[pos flags] (split-with #(not (str/starts-with? % "--")) args)]
+    [(vec pos) (into {} (map (fn [[k v]] [(keyword (subs k 2)) v])) (partition 2 flags))]))
+
+(defn- git-user []
+  (let [{:keys [exit out]} (shell {:out :string :err :string :continue true} "git config user.name")]
+    (when (zero? exit) (not-empty (str/trim out)))))
+
+(defn- page-state [path] (json/parse-string (slurp path)))
+
+(defn- run [[cmd & args]]
+  (let [[pos {:keys [by model basis confidence]}] (opts args)
+        s #(ns-resolve 'ai-behaviors.rdf.session %)]
+    (case cmd
+      "draft"       (let [[dir page file] pos
+                          by (or by (git-user) (throw (ex-info "--by is needed: git has no user.name" {})))]
+                      (when-not (and dir page file model) (throw (ex-info usage {})))
+                      (pprint (select-keys ((s 'write-draft!) dir page (page-state file) {:by by :model model})
+                                           [:deferred :moot :ruled-out :for-llm :unlisted :already :still-affecting])))
+      "record-page" (let [[dir page] pos] (pprint ((s 'record-page!) dir page)))
+      "record-llm"  (let [[dir file] pos]
+                      (when-not (and dir file model) (throw (ex-info usage {})))
+                      (pprint ((s 'record-llm!) dir file model)))
+      "promote"     (let [[from to file] pos] (pprint ((s 'promote!) from to (edn/read-string (slurp file)))))
+      "confirm"     (let [[store claim] pos]
+                      (when-not (and store claim by model) (throw (ex-info usage {})))
+                      (pprint ((s 'confirm!) store (edn/read-string claim)
+                               {:by by :model model :basis (or basis "Confirmed in review.")
+                                :confidence (some-> confidence keyword)})))
+      "record"      (let [[store file] pos]
+                      (when-not (and store file model) (throw (ex-info usage {})))
+                      (pprint ((s 'record-entries!) store file model)))
+      (throw (ex-info usage {})))))
+
+(defn -main [& args]
+  (when (empty? args) (println usage) (System/exit 0))
+  (load-datahike!)
+  (require 'ai-behaviors.rdf.session)
+  (try (run args)
+       (catch clojure.lang.ExceptionInfo e
+         (binding [*out* *err*] (println (ex-message e)))
+         (System/exit 1))))
