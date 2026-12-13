@@ -1035,6 +1035,34 @@ assert_contains "$OUT" "# #decision-ready — Decision-ready" && \
   assert_contains "$OUT" "naming it by file and lines" && \
   assert_not_contains "$OUT" "htmlChannel.record(id,null)" && pass
 
+run_test "relevant_injects_rules"
+OUT=$(invoke "#Test #relevant" | context_of)
+assert_contains "$OUT" "# #relevant — Relevant" && \
+  assert_contains "$OUT" "# #=test — Test" && \
+  assert_contains "$OUT" "relevant ∩ {BelowBarAsFinding, DroppedFinding, KnownAsNew, ConvergedWithNewRelevantFinding, UnrecordedFinding} = ∅" && \
+  assert_contains "$OUT" "a refusal that writes nothing is relevant only when documented use triggers it" && \
+  assert_contains "$OUT" "It decides what is reported, not what is tried" && \
+  assert_contains "$OUT" "The mode's ⊣ stands." && \
+  assert_contains "$OUT" "Not pursued: one line per finding: its id, where, what reaches it, and what it does to data." && \
+  assert_contains "$OUT" "else ai/findings.md" && \
+  assert_contains "$OUT" "Found again after fix-picked: new, a regression or a fix not applied." && \
+  assert_contains "$OUT" "Converged: no new relevant finding (round <n>). No #Code needed; next: commit, or #Record." && \
+  assert_contains "$OUT" "With #triage: a Not-pursued line carries its label and \"non-blocking\" after its id" && \
+  assert_contains "$OUT" "With #decision-ready: each relevant finding also offers \"Leave open\"" && \
+  assert_contains "$OUT" "With #html: each Not-pursued line is its own question" && \
+  assert_contains "$OUT" "untouched → not promoted, not deferred" && \
+  assert_contains "$OUT" "to the lines they name, whatever their status; a line with no answer keeps its status." && \
+  assert_contains "$OUT" "Round n = its highest \`## R<n>\` header + 1, else 1." && \
+  assert_contains "$OUT" "\"finding\" when k is 1." && \
+  assert_contains "$OUT" "A Promote box is a one-line choice: its Not-pursued line is its whole context" && pass
+
+run_test "relevant_with_review"
+OUT=$(invoke "#Review #relevant" | context_of)
+assert_contains "$OUT" "# #relevant — Relevant" && \
+  assert_contains "$OUT" "# #=review — Review" && \
+  assert_contains "$OUT" "# #triage — Triage" && \
+  assert_contains "$OUT" "Writing it is report output, allowed in #=review and #=test." && pass
+
 run_test "offline_injects_rules"
 OUT=$(invoke "#offline" | context_of)
 assert_contains "$OUT" "# #offline — Offline" && \

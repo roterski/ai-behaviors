@@ -27,6 +27,7 @@ When findings are delivered, fixes go to `#Code`; structural findings — naming
 - `#coherence` — surface contradictions and context-misfits as findings
 - `#scope` — flag mis-placed work as a finding class
 - `#decision-ready` — each finding offers its fixes as options
+- `#relevant` — report only what documented use reaches or what harms data; say when the rounds converge
 
 ## Common prompts
 
