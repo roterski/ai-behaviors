@@ -151,6 +151,7 @@ Each is orthogonal to qualities and to each other. Some pair naturally with spec
 | `#evaluate`         | Uniform evaluation    | Every item × every dimension, no cell skipped              |
 | `#obligations`      | Priority levels       | MUST / SHOULD / MAY / WONT per item                        |
 | `#triage`           | Finding triage        | Label (issue/suggestion/question/nitpick) + blocking + location |
+| `#relevant`         | Finding relevance     | Report what documented use reaches or harms data; the rest one line each; "Converged" when a round finds nothing new |
 | `#provenance`       | Origin tracking       | Track where every idea/claim/candidate came from           |
 | `#wbs`              | Work breakdown        | Hierarchical decomposition, numbered, addressable          |
 | `#falsifiable`      | Verification          | Every item has a done-condition or falsification-condition |
@@ -429,6 +430,7 @@ From the repo root:
 - `tests/dogfood/converge/KEY.md` — a manual end-to-end run of `#Collate` → `#Converge` → Crux loop, with planted flaws and pass/fail checks
 - `tests/dogfood/stepback/KEY.md` — a manual run of a stuck session → `#Stepback` → fresh-session handoff, with plants and pass/fail checks
 - `tests/dogfood/refactor/KEY.md` — a manual `#Refactor` run against planted bugs, renames and coverage gaps, with pass/fail checks
+- `tests/dogfood/relevant/KEY.md` — a manual three-round `#Test #relevant` run against planted findings above and below the bar, with pass/fail checks
 
 ## Custom behaviors
 

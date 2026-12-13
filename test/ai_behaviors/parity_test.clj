@@ -29,7 +29,8 @@
    "#statecharts" "#=tour #statecharts #html" "#EXPLAIN #statecharts"
    "#decision-ready" "#Design #html #decision-ready" "#=research #decision-ready" "#EXPLAIN #decision-ready"
    "#=review #decision-ready" "#=test #html #decision-ready"
-   "#offline" "#Design #html #offline" "#EXPLAIN #offline"])
+   "#offline" "#Design #html #offline" "#EXPLAIN #offline"
+   "#Test #relevant" "#=review #triage #relevant" "#EXPLAIN #relevant"])
 
 (defn- hook-context
   "additionalContext from hook `script` fed `payload`, with a fresh HOME and XDG dir."

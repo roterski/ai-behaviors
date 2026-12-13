@@ -376,6 +376,15 @@ assert_contains "$OUT" "# #decision-ready — Decision-ready" && \
   assert_contains "$OUT" "A diff with hunk choices is one question" && \
   assert_not_contains "$OUT" "htmlChannel.record(id,null)" && pass
 
+run_test "eca_relevant_injects_rules"
+OUT=$(invoke "#Test #relevant" | context_of)
+assert_contains "$OUT" "# #relevant — Relevant" && \
+  assert_contains "$OUT" "# #=test — Test" && \
+  assert_contains "$OUT" "relevant ∩ {BelowBarAsFinding, DroppedFinding, KnownAsNew, ConvergedWithNewRelevantFinding, UnrecordedFinding} = ∅" && \
+  assert_contains "$OUT" "Converged: no new relevant finding (round <n>)." && \
+  assert_contains "$OUT" "Round n = its highest \`## R<n>\` header + 1, else 1." && \
+  assert_contains "$OUT" "With #triage: a Not-pursued line carries its label and \"non-blocking\" after its id" && pass
+
 run_test "eca_offline_injects_rules"
 OUT=$(invoke "#offline" | context_of)
 assert_contains "$OUT" "# #offline — Offline" && \
