@@ -30,8 +30,11 @@
   A bug (any known fault, simple-made-automated's CONVENTION) is recorded from a finding's option: :bug :open records
   the question in bugs with the bug entity and the person's [bug :bug/affects component] reifier per component;
   :bug :workaround the question in its own kind (a decision) and the bug with :bug/workaround the option's text;
-  :bug :fixed, on a question naming a recorded bug with :fixes, the question in bugs and the bug closed:
-  its asserted affects reifiers un-asserted and :bug/fix the option's text. Components are session-wide,
+  a :bug {:recorded <bug> :affects …} names a bug recorded on an earlier page, which these add to (and reopen,
+  retracting its :bug/fix) instead of recording another.
+  :bug :fixed, on a question naming a recorded bug with :fixes, the question in bugs and the person's
+  affects reifiers on it un-asserted; :bug/fix the option's text once no one's asserted affects reifier is left,
+  so a bug has a :bug/fix only while it affects nothing. Components are session-wide,
   <s>.component/<slug>, defined by the first bug on them in the bugs store."
   (:require [clojure.string :as str]))
 
@@ -163,24 +166,35 @@
   "What option `v` of question `q` records about a bug, by its :bug mark (see the namespace doc), into bugs:
   {:entities [...] :claims [...] :updates [names the bugs store already has]}; nil for an option with no mark.
   `stated` are the person's annotations of the answer (by, origin, at, evidence, confidence, condition).
-  Pre (else throws): for :fixed, the question's :fixes names a bug the session's bugs store has (`known`).
-  `affecting` is {bug {name of an asserted :bug/affects reifier, who stated it}} of that store.
-  :fixed withdraws only the person's own affects claims; others' are in :still-affecting [{:bug :claim :by}].
-  With none of theirs left it returns {:already [bug]}: the person closed it before, and nothing is written."
-  [{:keys [session page known affecting]} sc q v note stated]
+  Pre (else throws): the bug the question's :fixes or its :bug's :recorded names is one the session's bugs store has (`known`).
+  `affecting` is {bug {name of an asserted :bug/affects reifier, who stated it}} of that store, `fix-of` {bug #{its :bug/fix}}.
+  :open and :workaround on a :recorded bug add to it, and retract its :bug/fix: it affects something again.
+  :fixed withdraws only the person's own affects claims; others' are in :still-affecting [{:bug :claim :by}],
+  and while any is left :bug/fix isn't set (the option's text stays in the answered question).
+  With none of theirs left it returns {:already [bug]}: the person closed it before, and nothing is written.
+  Post: a bug has a :bug/fix only while no asserted affects reifier is on it."
+  [{:keys [session page known affecting fix-of]} sc q v note stated]
   (let [{:keys [bug affects component]} (names session page)
         {b :bug fixes :fixes options :options} (get-in sc [:questions q])
         text  (get-in options [v :description] v)
         mark  (bug-mark sc q v)
-        basis (fn [what] [(if (blank? note) (str what " on page " page ".") note)])]
+        basis (fn [what] [(if (blank? note) (str what " on page " page ".") note)])
+        recorded! (fn [n what]
+                    (when-not (contains? (get known "bugs" #{}) n)
+                      (throw (ex-info (str "Question " q " " what " " (pr-str n) ", which the session's bugs store hasn't")
+                                      {:question q :bug n}))))]
     (case mark
       nil nil
       (:open :workaround)
-      (let [n (bug q)]
-        {:entities (into [(cond-> {:name n}
-                            (:description b)    (assoc :description (:description b))
-                            (:symptom b)        (assoc :bug/symptom (:symptom b))
-                            (= :workaround mark) (assoc :bug/workaround [text]))]
+      (let [recorded (:recorded b)
+            n        (or recorded (bug q))
+            _        (when recorded (recorded! n "names the recorded bug"))]
+        {:entities (into (if recorded
+                           (cond-> [] (= :workaround mark) (conj {:name n :bug/workaround [text]}))
+                           [(cond-> {:name n}
+                              (:description b)    (assoc :description (:description b))
+                              (:symptom b)        (assoc :bug/symptom (:symptom b))
+                              (= :workaround mark) (assoc :bug/workaround [text]))])
                          (for [[c d] (sort-by key (:affects b))
                                :when (not (contains? (get known "bugs" #{}) (component c)))]
                            (cond-> {:name (component c)} d (assoc :description d))))
@@ -193,18 +207,17 @@
                                        stated
                                        {:claim/basis (basis (if (= :open mark) "Left open" "Worked around"))})
                           (seq (:reproduced-on b)) (assoc :observed/reproducedOn (vec (:reproduced-on b))))))
-         :updates []})
+         :retractions (vec (for [f (sort (get fix-of n))] [:db/retract [:name n] :bug/fix f]))
+         :updates (if recorded [n] [])})
       :fixed
-      (do (when-not (contains? (get known "bugs" #{}) fixes)
-            (throw (ex-info (str "Question " q " closes " (pr-str fixes) ", which the session's bugs store hasn't")
-                            {:question q :fixes fixes})))
+      (do (recorded! fixes "closes")
           (let [by     (:claim/by stated)
                 claims (sort-by key (get affecting fixes))
                 own    (vec (for [[r who] claims :when (= by who)] r))
                 others (vec (for [[r who] claims :when (not= by who)] {:bug fixes :claim r :by who}))]
             (if (empty? own)
               {:already [fixes] :still-affecting others}
-              {:entities [{:name fixes :bug/fix text}]
+              {:entities (if (seq others) [] [{:name fixes :bug/fix text}])
                :claims   (mapv (fn [r] {:name r :rdf/asserted false}) own)
                :updates  (into [fixes] own)
                :still-affecting others}))))))
@@ -378,25 +391,35 @@
       (throw (ex-info (str "Revision " rev " has IDs that are both a question and a proposal: " (pr-str (vec (sort both))))
                       {:rev rev :ids (vec both)})))))
 
+(defn- bug-name?
+  "Whether `n` is a bug's name: <s>.<page>.bug/<question>."
+  [n] (and (keyword? n) (boolean (some-> (namespace n) (str/ends-with? ".bug")))))
+
 (defn- refuse-bad-bugs!
   "Throws, naming the question, when a sidecar of `revs` marks an option with a :bug its question can't take:
   :open or :workaround on a question with no :bug, :fixed on one with no :fixes, a mark that's none of them;
   or gives a :bug whose :affects isn't a non-empty map of component to description (strings; what it affects
   is its claim, bugs.edn), with two components of one name, or whose :reproduced-on isn't a list of strings;
+  a :bug whose :recorded isn't a bug's name, or that has both :recorded and the :description or :symptom it already has;
   or a :fixes that isn't a bug's name (<s>.<page>.bug/<question>)."
   [sidecars revs]
   (doseq [rev (sort revs)
           [q {b :bug fixes :fixes options :options}] (sort-by key (:questions (get sidecars rev)))]
     (when b
-      (let [{as :affects ro :reproduced-on} b
+      (let [{as :affects ro :reproduced-on rec :recorded} b
             refuse (fn [what] (throw (ex-info (str "Question " q "'s :bug " what) {:question q})))]
         (when-not (and (map? as) (seq as) (every? string? (keys as)) (every? string? (vals as)))
           (refuse (str "has :affects " (pr-str as) ": give a map of each component it affects to what it is, {\"<slug>\" \"<description>\"}")))
         (when-let [same (seq (for [[_ cs] (group-by slug (keys as)) :when (next cs)] (vec (sort cs))))]
           (refuse (str "has :affects components that map to one name; rename them: " (pr-str (vec same)))))
         (when-not (or (nil? ro) (and (sequential? ro) (every? string? ro)))
-          (refuse (str "has :reproduced-on " (pr-str ro) ": give a list of strings, [\"<failing test or place>\"]")))))
-    (when (and fixes (not (and (keyword? fixes) (some-> (namespace fixes) (str/ends-with? ".bug")))))
+          (refuse (str "has :reproduced-on " (pr-str ro) ": give a list of strings, [\"<failing test or place>\"]")))
+        (when (some? rec)
+          (when-not (bug-name? rec)
+            (refuse (str "has :recorded " (pr-str rec) ", which isn't a bug's name, <s>.<page>.bug/<question>")))
+          (when-let [ks (seq (filter #(contains? b %) [:description :symptom]))]
+            (refuse (str "has :recorded and " (str/join ", " ks) ", which the recorded bug already has: drop them"))))))
+    (when (and fixes (not (bug-name? fixes)))
       (throw (ex-info (str "Question " q "'s :fixes " (pr-str fixes) " isn't a bug's name, <s>.<page>.bug/<question>")
                       {:question q :fixes fixes})))
     (doseq [[v {m :bug}] (sort-by key options) :when m :let [m (keyword m)]]
@@ -415,6 +438,32 @@
                          " are answered so that two of your answers would stand on one matter: answer only one of them")
                     {:proposals (vec (sort (map first xs)))}))))
 
+(defn- with-bug-entities
+  "`drafted` (bug-store entities) with `entities` added: one of a name already drafted is merged into it,
+  its :bug/workaround texts added to the drafted ones (two findings on one page can name one recorded bug),
+  its other attributes the drafted entity's (a component is defined by the first finding naming it)."
+  [drafted entities]
+  (reduce (fn [es e]
+            (if-let [i (first (keep-indexed (fn [i x] (when (= (:name e) (:name x)) i)) es))]
+              (update es i (fn [x] (cond-> (merge e x)
+                                     (or (:bug/workaround x) (:bug/workaround e))
+                                     (assoc :bug/workaround (vec (distinct (concat (:bug/workaround x) (:bug/workaround e))))))))
+              (conj es e)))
+          (vec drafted) entities))
+
+(defn- refuse-closing-and-adding!
+  "Throws, naming the questions, when one page's answers both close a bug (:bug :fixed) and add to it
+  (:bug :open or :workaround on a finding naming it :recorded): the bug would come out fixed and affecting something.
+  `bug-acts` is [[question bug mark]]."
+  [bug-acts]
+  (doseq [[b xs] (group-by second bug-acts)
+          :let [closing (sort (for [[q _ m] xs :when (= :fixed m)] q))
+                adding  (sort (for [[q _ m] xs :when (not= :fixed m)] q))]
+          :when (and (seq closing) (seq adding))]
+    (throw (ex-info (str "Questions " (str/join ", " closing) " close bug " b " and " (str/join ", " adding)
+                         " add to it, on one page: answer only one way")
+                    {:bug b :closing (vec closing) :adding (vec adding)}))))
+
 (defn draft
   "The entries for the page's answers, by store kind, and what they leave out:
   {:model m :entities {kind [...]} :claims {kind [...]}
@@ -430,9 +479,11 @@
   Pre: each answered question is in the sidecar of the revision it was answered on (else throws: the caller's sidecar is incomplete);
   in the latest revision and each revision an answer was given on, no two question IDs, nor two option values
   of one question, share a name (else throws: the page's IDs need renaming).
-  Throws, too, when two proposals' answers would leave two of the person's acts standing on one matter.
-  Post: one asserted person claim per question answered with an option, in the store of its option's kind
-  if the sidecar gives one; nothing for deferred, moot or ruled-out questions;
+  Throws, too, when two proposals' answers would leave two of the person's acts standing on one matter,
+  or when its answers both close a bug and add to it (`refuse-closing-and-adding!`).
+  Post: one asserted person claim per question answered with an option, in the store of the question's kind,
+  or in bugs for an option marked :bug :open or :fixed; nothing for a bug the person already closed (in :already),
+  nor for deferred, moot or ruled-out questions;
   every answered question ID the latest sidecar doesn't list is in :unlisted, unrecorded."
   [{:keys [answers sidecars by] :as ctx}]
   (when-not (named? by)
@@ -488,15 +539,18 @@
            (throw (ex-info (str "The sidecar of revision " rev " lacks question " q) {:question q :rev rev}))
            (and (string? v) (contains? (get-in sc [:questions q :options]) v))
            (let [{:keys [kind entities claims bug]} (question-claims ctx sc q v note)
-                 drafted (set (map :name (get-in acc [:entities "bugs"])))
-                 acc     (update acc :still-affecting into (:still-affecting bug))]
+                 b       (get-in sc [:questions q])
+                 acc     (cond-> (update acc :still-affecting into (:still-affecting bug))
+                           (bug-mark sc q v)
+                           (update :bug-acts conj [q (or (:fixes b) (get-in b [:bug :recorded]) ((:bug (names (:session ctx) (:page ctx))) q))
+                                                  (bug-mark sc q v)]))]
              (if (seq (:already bug))
                (update acc :already into (:already bug))
                (-> acc
                    (update-in [:entities kind] (fnil into []) entities)
                    (update-in [:claims kind] (fnil into []) claims)
-                   (cond-> bug (-> (update-in [:entities "bugs"] (fnil into []) (remove (comp drafted :name) (:entities bug)))
-                                   (update-in [:claims "bugs"] (fnil into []) (:claims bug))
+                   (cond-> bug (-> (update-in [:entities "bugs"] with-bug-entities (:entities bug))
+                                   (update-in [:claims "bugs"] (fnil into []) (concat (:retractions bug) (:claims bug)))
                                    (update :updates into (:updates bug)))))))
            ;; no option to resolve to: the LLM adds the claim, about the question and options drafted here
            :else (-> acc
@@ -505,9 +559,11 @@
                                              (not (blank? v)) (assoc :value v)
                                              (not (blank? note)) (assoc :note note)))))))
      {:model (:model ctx) :entities {} :claims {} :deferred [] :moot [] :ruled-out [] :for-llm [] :unlisted unlisted :already [] :updates [] :still-affecting []
-      :acts []}
+      :acts [] :bug-acts []}
      (concat (sort questions) (sort proposals))) d
-      (do (refuse-contrary-acts! (:acts d)) (dissoc d :acts)))))
+      (do (refuse-contrary-acts! (:acts d))
+          (refuse-closing-and-adding! (:bug-acts d))
+          (dissoc d :acts :bug-acts)))))
 
 (defn additions-problems
   "Why the LLM's `additions` ({:entities {kind [...]} :claims {kind [...]}}) can't be recorded with `draft`, if any.

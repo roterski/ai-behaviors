@@ -507,3 +507,91 @@
       (is (= [:s.q.bug/f] (:already d)))
       (is (empty? (get-in d [:entities "bugs"])))
       (is (empty? (get-in d [:claims "bugs"]))))))
+
+(deftest the-fix-waits-until-no-ones-affects-claim-is-left
+  (let [ctx {:known {"bugs" #{:s.q.bug/f}}}
+        fixes #(vec (for [e (get-in % [:entities "bugs"]) :when (contains? e :bug/fix)] e))]
+    (is (empty? (fixes (draft-1 closing {"c" (a "fixed" 1)}
+                                (assoc ctx :affecting {:s.q.bug/f {:s.q.claim/f.affects.draft "Ann" :s.r.claim/g.affects.draft "Bob"}}))))
+        "Bob's claim stays, so the bug isn't fixed yet")
+    (is (= [{:name :s.q.bug/f :bug/fix "Fixed: guarded X"}]
+           (fixes (draft-1 closing {"c" (a "fixed" 1)} (assoc ctx :affecting {:s.q.bug/f {:s.q.claim/f.affects.draft "Ann"}}))))
+        "Ann's claim was the last")))
+
+;; ---------------------------------------------------------------- a finding that is a recorded bug
+
+(def ^:private again
+  (with-bug {:recorded :s.q.bug/f :affects {"draft" "draft.clj" "cli" "cli.clj"} :reproduced-on ["t2"]}))
+
+(deftest a-finding-naming-a-recorded-bug-adds-to-it
+  (let [d (draft-1 (assoc-in again [:questions "f" :options "work"] {:description "Work around: avoid X" :bug :workaround})
+                   {"f" (a "work" 1)}
+                   {:known {"bugs" #{:s.q.bug/f :s.component/draft}}})]
+    (is (= [{:name :s.q.bug/f :bug/workaround ["Work around: avoid X"]} {:name :s.component/cli :description "cli.clj"}]
+           (get-in d [:entities "bugs"]))
+        "no new bug, its workaround added, only the unknown component defined")
+    (is (= #{[:s.p.claim/f.affects.cli :s.component/cli] [:s.p.claim/f.affects.draft :s.component/draft]}
+           (set (for [c (get-in d [:claims "bugs"]) :when (= [:name :s.q.bug/f] (:rdf/subject c))]
+                  [(:name c) (second (:rdf/object c))]))))
+    (is (some #{:s.q.bug/f} (:updates d)))))
+
+(deftest leaving-a-fixed-bug-open-again-retracts-its-fix
+  (let [d (draft-1 again {"f" (a "open" 1)}
+                   {:known {"bugs" #{:s.q.bug/f :s.component/draft :s.component/cli}} :fix-of {:s.q.bug/f #{"Fixed: guarded"}}})]
+    (is (some #{[:db/retract [:name :s.q.bug/f] :bug/fix "Fixed: guarded"]} (get-in d [:claims "bugs"])))
+    (is (empty? (filter #(= :s.q.bug/f (:name %)) (get-in d [:entities "bugs"]))) "Leave open adds no attribute to it")))
+
+(deftest a-recorded-bug-must-be-a-bug-the-store-has-without-its-own-description
+  (is (thrown-with-msg? Exception #"Question f.*names the recorded bug :s\.q\.bug/f, which the session's bugs store hasn't"
+                        (draft-1 again {"f" (a "open" 1)} {:known {"bugs" #{}}})))
+  (is (thrown-with-msg? Exception #"Question f.*:recorded :s\.component/draft.*isn't a bug's name"
+                        (draft-1 (assoc-in again [:questions "f" :bug :recorded] :s.component/draft) {"f" (a "open" 1)})))
+  (is (thrown-with-msg? Exception #"Question f.*:recorded and :description"
+                        (draft-1 (assoc-in again [:questions "f" :bug :description] "Crash") {"f" (a "open" 1)}))))
+
+;; ---------------------------------------------------------------- one page meeting one recorded bug twice
+
+(defn- finding-on
+  "A finding question whose :bug is `bug`, offering a fix, Leave open and Work around."
+  [bug]
+  {:description "X" :bug bug
+   :options {"fix" {:description "Fix"}
+             "open" {:description "Leave open" :bug :open}
+             "work" {:description "Work around: avoid X" :bug :workaround}}})
+
+(def ^:private known-f {"bugs" #{:s.p.bug/f :s.component/draft}})
+
+(deftest two-findings-naming-one-recorded-bug-keep-both-workarounds
+  (let [sc {:rev 1 :kind "decisions"
+            :questions {"f" (finding-on {:recorded :s.p.bug/f :affects {"draft" "d"}})
+                        "g" (assoc-in (finding-on {:recorded :s.p.bug/f :affects {"draft" "d"}}) [:options "work" :description] "Work around: avoid Y")}}
+        d  (draft-1 sc {"f" (a "work" 1) "g" (a "work" 1)} {:known known-f})]
+    (is (= [{:name :s.p.bug/f :bug/workaround ["Work around: avoid X" "Work around: avoid Y"]}]
+           (filter #(= :s.p.bug/f (:name %)) (get-in d [:entities "bugs"]))))))
+
+(deftest one-page-cant-both-close-and-add-to-a-bug
+  (let [sc {:rev 1 :kind "decisions"
+            :questions {"c" {:description "Bug f: fixed?" :fixes :s.p.bug/f
+                             :options {"fixed" {:description "Fixed: guarded" :bug :fixed} "no" {}}}
+                        "f" (finding-on {:recorded :s.p.bug/f :affects {"draft" "d"}})}}
+        ctx {:known known-f :affecting {:s.p.bug/f {:s.p.claim/f.affects.draft "Ann"}}}]
+    (is (thrown-with-msg? Exception #"Questions c close bug :s\.p\.bug/f and f add to it"
+                          (draft-1 sc {"c" (a "fixed" 1) "f" (a "open" 1)} ctx)))
+    (is (some? (draft-1 sc {"c" (a "fixed" 1) "f" (a "fix" 1)} ctx)) "a fix choice on the finding adds nothing")))
+
+(deftest the-last-claims-owner-closing-records-their-fix
+  (let [d (draft-1 closing {"c" (a "fixed" 1)} {:by "Bob" :known {"bugs" #{:s.q.bug/f}}
+                                                 :affecting {:s.q.bug/f {:s.r.claim/g.affects.draft "Bob"}}})]
+    (is (= [{:name :s.q.bug/f :bug/fix "Fixed: guarded X"}] (filter :bug/fix (get-in d [:entities "bugs"]))))))
+
+(deftest a-recorded-bug-on-an-unknown-component-defines-it-once
+  (let [sc {:rev 1 :kind "decisions"
+            :questions {"f" (finding-on {:recorded :s.p.bug/f :affects {"cli" "c"}})
+                        "g" (finding-on {:recorded :s.p.bug/f :affects {"cli" "c"}})}}
+        d  (draft-1 sc {"f" (a "open" 1) "g" (a "open" 1)} {:known known-f})]
+    (is (= 1 (count (filter #(= :s.component/cli (:name %)) (get-in d [:entities "bugs"])))))))
+
+(deftest a-recorded-bug-with-an-empty-affects-is-refused
+  (is (thrown-with-msg? Exception #"Question f.*:affects"
+                        (draft-1 {:rev 1 :kind "decisions" :questions {"f" (finding-on {:recorded :s.p.bug/f :affects {}})}}
+                                 {"f" (a "open" 1)} {:known known-f}))))

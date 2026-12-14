@@ -62,7 +62,7 @@
   "What `draft` reads from the session's stores: those the proposals of `scs` ({rev sidecar}) name, and bugs,
   where findings record bugs and close them. {:proposed {name reifier} :known {kind #{names}}
   :asserting #{names of reifiers asserting their triple themselves}
-  :affecting {bug {asserted :bug/affects reifier's name, who stated it}}};
+  :affecting {bug {asserted :bug/affects reifier's name, who stated it}} :fix-of {bug #{its :bug/fix}}};
   a store not yet there has none."
   [session-dir scs]
   (let [kinds     (distinct (cons "bugs" (for [[_ sc] scs [id p] (:proposals sc)] (draft/proposal-store id p))))
@@ -78,7 +78,11 @@
                         (for [r (get reifiers "bugs")
                               :let [[bug p] (:triple r)]
                               :when (and (= :bug/affects p) (asserting (:name r)))]
-                          [bug (:name r) (get-in r [:annotations :claim/by])]))}))
+                          [bug (:name r) (get-in r [:annotations :claim/by])]))
+     :fix-of    (if-let [path (get paths "bugs")]
+                  (reduce (fn [m [bug f]] (update m bug (fnil conj #{}) f)) {}
+                          (rs/q path '[:find ?n ?f :where [?b :bug/fix ?f] [?b :name ?n]]))
+                  {})}))
 
 (defn write-draft!
   "Drafts the entries for `page`'s answers and writes them to the page's draft file. Returns the draft.
@@ -272,9 +276,10 @@
 
 (defn- with-bug-claims
   "`renames` plus, for each renamed bug, its :bug/affects reifiers in `state-entities`, renamed after it:
-  <bug's plain name>.affects.<component's plain name>; a promoted bug still says what it affects.
+  <bug's plain name>.affects.<component's plain name, its namespace too: ns.name>; a promoted bug still says what it affects.
   An entry `renames` names already keeps the user's name for it.
-  Throws, naming them, when a component those reifiers point at isn't renamed too: the project would lack it."
+  Throws, naming them, when a component those reifiers point at isn't renamed too: the project would lack it;
+  or when two components' plain names give one reifier name (:a/b.c and :a.b/c both give a.b.c)."
   [state-entities renames]
   (let [claims  (for [r state-entities
                       :let [[_ bug] (:rdf/subject r)]
@@ -284,10 +289,14 @@
     (when (seq lacking)
       (throw (ex-info (str "Promoting a bug needs the components it affects renamed too: " (pr-str (vec lacking)))
                       {:components (vec lacking)})))
-    (merge (into {} (for [r claims
-                          :let [[_ bug] (:rdf/subject r) [_ c] (:rdf/object r) to (renames bug)]]
-                      [(:name r) (keyword (namespace to) (str (name to) ".affects." (name (renames c))))]))
-           renames)))
+    (let [named (for [r claims
+                      :let [[_ bug] (:rdf/subject r) [_ c] (:rdf/object r) to (renames bug) k (renames c)]]
+                  {:from (:name r) :component k
+                   :to (keyword (namespace to) (str (name to) ".affects." (str (some-> (namespace k) (str ".")) (name k))))})]
+      (doseq [[to xs] (group-by :to named) :let [cs (sort-by str (distinct (map :component xs)))] :when (next cs)]
+        (throw (ex-info (str "Components " (str/join " and " cs) " give one claim name, " to ": rename one of them")
+                        {:components (vec cs) :name to})))
+      (merge (into {} (map (juxt :from :to)) named) renames))))
 
 (defn promotion
   "The entries that copy `renames`' keys ({session-name plain-name}) out of `state-entities`

@@ -3,6 +3,7 @@
   ratings' confidence and the resolves predicate, as simple-made-automated's usages define them."
   (:require [ai-behaviors.rdf.session :as session]
             [babashka.fs :as fs]
+            [babashka.process :as p]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.test :refer [deftest is testing]]
@@ -548,7 +549,7 @@
 ;; ---------------------------------------------------------------- against simple-made-automated's own usages
 
 (def ^:private sma-usages
-  "$SMA_HOME/usages: the tests below run against the real usages when it is set, and are skipped otherwise."
+  "$SMA_HOME/usages: the tests below run against the real usages when it is set; without it they are skipped, which only `bb test:unit` allows (`bb test` requires SMA_HOME)."
   (some-> (System/getenv "SMA_HOME") (io/file "usages") str))
 
 (defn- a1 [v] {"value" v "rev" 1 "at" "2026-12-12T10:00:00Z"})
@@ -672,3 +673,56 @@
                (rs/q project '[:find ?n ?b ?c :where [?r :rdf/predicate :bug/affects] [?r :rdf/asserted true] [?r :name ?n]
                                [?r :rdf/subject ?bs] [?bs :name ?b] [?r :rdf/object ?cs] [?cs :name ?c]])))
         (is (some? (rs/check! project)))))))
+
+(deftest a-fixed-bug-found-again-reopens-in-a-real-bugs-store
+  (with-real-usages finding-sidecar
+    (fn [_ dir]
+      (record-p! dir {"f" (a1 "open")})
+      (let [path  (session/store-path dir "bugs")
+            page! (fn [page sc answers]
+                    (spit (io/file dir (str page "@1.claims.edn")) (pr-str (assoc sc :page page)))
+                    (session/write-draft! dir page {"done" true "decisions" answers} {:by "Ann" :model "M"})
+                    (session/record-page! dir page))
+            fix   #(set (rs/q path '[:find [?f ...] :where [?b :name :s.p.bug/f] [?b :bug/fix ?f]]))]
+        (page! "q" {:rev 1 :kind "decisions"
+                    :questions {"c" {:description "Bug f: fixed?" :fixes :s.p.bug/f
+                                     :options {"fixed" {:description "Fixed: guarded X" :bug :fixed} "no" {}}}}}
+               {"c" (a1 "fixed")})
+        (is (= #{"Fixed: guarded X"} (fix)))
+        (is (= ["bugs" "decisions"]
+               (page! "r" (assoc-in finding-sidecar [:questions "f" :bug] {:recorded :s.p.bug/f :affects {"draft" "draft.clj"}})
+                      {"f" (a1 "work")})))
+        (is (empty? (fix)) "found again, it's open: its fix is retracted")
+        (is (= 1 (count (rs/q path '[:find [?b ...] :where [?b :bug/symptom _]]))) "no second bug")
+        (is (some? (rs/check! path)))))))
+
+(deftest a-namespaced-component-keeps-its-namespace-in-the-promoted-claims-name
+  (with-real-usages finding-sidecar
+    (fn [root dir]
+      (record-p! dir {"f" (a1 "open")})
+      (let [project (str (io/file root "store" "bugs.edn"))]
+        (io/make-parents project)
+        (rs/init! project (str (io/file root "usages" "bugs.edn")) "t")
+        (session/promote! (session/store-path dir "bugs") project {:s.p.bug/f :crash-on-x :s.component/draft :rdf/draft})
+        (is (= [:crash-on-x.affects.rdf.draft]
+               (rs/q project '[:find [?n ...] :where [?r :rdf/predicate :bug/affects] [?r :name ?n]])))))))
+
+(deftest components-whose-plain-names-join-alike-are-refused-naming-them
+  (with-real-usages (assoc-in finding-sidecar [:questions "f" :bug :affects] {"x" "one" "y" "two"})
+    (fn [root dir]
+      (record-p! dir {"f" (a1 "open")})
+      (let [project (str (io/file root "store" "bugs.edn"))]
+        (io/make-parents project)
+        (rs/init! project (str (io/file root "usages" "bugs.edn")) "t")
+        (is (thrown-with-msg? Exception #"Components :a.b/c and :a/b.c give one claim name"
+                              (session/promote! (session/store-path dir "bugs") project
+                                                {:s.p.bug/f :crash :s.component/x :a/b.c :s.component/y :a.b/c})))))))
+
+;; ---------------------------------------------------------------- the test task
+
+(deftest bb-test-refuses-a-blank-or-wrong-sma-home
+  (doseq [v ["" "/nonexistent-sma"]]
+    (let [{:keys [exit out err]} (p/shell {:out :string :err :string :continue true :extra-env {"SMA_HOME" v}}
+                                          "timeout" "120" "bb" "test")]
+      (is (and (= 1 exit) (re-find #"SMA_HOME" err) (not (re-find #"Ran " out)))
+          (str "SMA_HOME=" (pr-str v) ": refused before running? exit " exit)))))
