@@ -1043,7 +1043,14 @@ assert_contains "$OUT" "# #relevant — Relevant" && \
   assert_contains "$OUT" "a refusal that writes nothing is relevant only when documented use triggers it" && \
   assert_contains "$OUT" "It decides what is reported, not what is tried" && \
   assert_contains "$OUT" "The mode's ⊣ stands." && \
-  assert_contains "$OUT" "Not pursued: one line per finding: its id, where, what reaches it, and what it does to data." && \
+  assert_contains "$OUT" "Each round also re-runs the case of every line and sub-line in the findings file, whatever its status" && \
+  assert_contains "$OUT" "A defect named anywhere in the report, a closing remark included, is a finding" && \
+  assert_contains "$OUT" "Not-pursued found again: judged against the bar again" && \
+  assert_contains "$OUT" "Cause: findings one named fix would remove are one finding." && \
+  assert_contains "$OUT" "A new instance joins a finding only when its failing case would pass after one of the finding's fixes" && \
+  assert_contains "$OUT" "fix-picked → new: the picked fix should have removed it" && \
+  assert_contains "$OUT" "· fixes: <fix> | <fix>" && \
+  assert_contains "$OUT" "Not pursued: one line per finding, its instances as sub-lines, as for relevant findings: its id, where, what reaches it, and what it does to data." && \
   assert_contains "$OUT" "else ai/findings.md" && \
   assert_contains "$OUT" "Found again after fix-picked: new, a regression or a fix not applied." && \
   assert_contains "$OUT" "Converged: no new relevant finding (round <n>). No #Code needed; next: commit, or #Record." && \

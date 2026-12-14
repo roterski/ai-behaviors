@@ -382,6 +382,9 @@ assert_contains "$OUT" "# #relevant — Relevant" && \
   assert_contains "$OUT" "# #=test — Test" && \
   assert_contains "$OUT" "relevant ∩ {BelowBarAsFinding, DroppedFinding, KnownAsNew, ConvergedWithNewRelevantFinding, UnrecordedFinding} = ∅" && \
   assert_contains "$OUT" "Converged: no new relevant finding (round <n>)." && \
+  assert_contains "$OUT" "Each round also re-runs the case of every line and sub-line in the findings file, whatever its status" && \
+  assert_contains "$OUT" "Cause: findings one named fix would remove are one finding." && \
+  assert_contains "$OUT" "fix-picked → new: the picked fix should have removed it" && \
   assert_contains "$OUT" "Round n = its highest \`## R<n>\` header + 1, else 1." && \
   assert_contains "$OUT" "With #triage: a Not-pursued line carries its label and \"non-blocking\" after its id" && pass
 
