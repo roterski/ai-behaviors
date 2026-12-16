@@ -1,10 +1,11 @@
 (ns ai-behaviors.rdf.session-test
   "A session recorded end to end in a temp project, with a usage written here: claim provenance,
   ratings' confidence and the resolves predicate, as simple-made-automated's usages define them."
-  (:require [ai-behaviors.rdf.session :as session]
+  (:require [ai-behaviors.rdf.inputs]
+            [ai-behaviors.rdf.session :as session]
             [babashka.fs :as fs]
             [babashka.process :as p]
-            [clojure.edn :as edn]
+            [cheshire.core :as json]
             [clojure.java.io :as io]
             [clojure.test :refer [deftest is testing]]
             [rdf-star :as rs]))
@@ -32,7 +33,28 @@
   {"store"     {"value" "edn" "rev" 1 "at" "2026-12-11T10:00:00Z"}
    "free-note" {"value" "A log file." "rev" 1 "at" "2026-12-11T10:01:00Z"}})
 
-(defn- done [answers] {"done" true "decisions" answers})
+(defn- done
+  "A page's answers as the tests give them: {id {\"value\" \"rev\" \"at\"}}; `draft!` logs them."
+  [answers] answers)
+
+(def ^:private tick (atom 0))
+
+(defn- answer!
+  "Appends `answers` to the session's decisions.jsonl as html-channel writes them, each a line, then
+  the reader's Done on their latest revision, at a time no other Done in the test has."
+  [dir page answers]
+  (let [rev (apply max 1 (keep #(get % "rev") (vals answers)))
+        at  (str (.plusMillis (java.time.Instant/parse "2026-12-16T00:00:00Z") (swap! tick inc)))
+        ls  (concat (for [[id v] (sort-by key answers)]
+                      (merge {"page" page "id" id "session" (fs/file-name dir)} v))
+                    [{"page" page "id" "status" "value" "done" "rev" rev "at" at "session" (fs/file-name dir)}])]
+    (spit (io/file dir "decisions.jsonl") (apply str (for [l ls] (str (json/generate-string l) "\n"))) :append true)))
+
+(defn- draft!
+  "Logs `answers` on `page` with a Done (`answer!`), then drafts it."
+  [dir page answers opts]
+  (answer! dir page answers)
+  (session/write-draft! dir page opts))
 
 (defn- with-project [f]
   (let [root (fs/file (fs/create-temp-dir {:prefix "rdf-session"}))
@@ -55,7 +77,7 @@
 (deftest records-a-page-and-what-the-llm-adds
   (with-project
     (fn [_ dir]
-      (let [d (session/write-draft! dir "p" (done answers) {:by "Ann" :model "Claude"})]
+      (let [d (draft! dir "p" (done answers) {:by "Ann" :model "Claude"})]
         (testing "the note-only answer is left to the LLM"
           (is (= [{:question "free" :rev 1 :note "A log file."}] (:for-llm d)))))
       (testing "additions that change what the person stated are refused, and nothing is written"
@@ -72,8 +94,13 @@
           (is (= [true :person] ((juxt :asserted? (comp :claim/origin :annotations)) (rs :s1.p.claim/store.edn))))
           (is (= [false :llm] ((juxt :asserted? (comp :claim/origin :annotations)) (rs :s1.p.claim/store.sql))))
           (is (= :llm (get-in (rs :s1.p.claim/free.log) [:annotations :claim/origin])))))
-      (testing "recording the page twice is refused"
-        (is (thrown-with-msg? Exception #"Names would merge" (session/record-page! dir "p")))))))
+      (testing "the additions file is kept with the input, not left to apply again"
+        (is (not (fs/exists? (session/additions-path dir "p")))))
+      (testing "recorded again without additions, the page keeps the person's choice and drops the LLM's addition"
+        (is (= ["decisions"] (session/record-page! dir "p")))
+        (let [rs (by-name (session/store-path dir "decisions"))]
+          (is (:asserted? (rs :s1.p.claim/store.edn)))
+          (is (nil? (rs :s1.p.claim/free.log))))))))
 
 (deftest records-the-llms-own-claims-only
   (with-project
@@ -90,7 +117,7 @@
 (deftest promotes-under-plain-names-and-refuses-collisions
   (with-project
     (fn [root dir]
-      (session/write-draft! dir "p" (done (dissoc answers "free-note")) {:by "Ann" :model "Claude"})
+      (draft! dir "p" (done (dissoc answers "free-note")) {:by "Ann" :model "Claude"})
       (session/record-page! dir "p")
       (let [project (str (io/file root "store" "decisions.edn"))
             renames {:s1.p/store :store-location :s1.p/store.edn :edn-files :s1.p.claim/store.edn :claim/store-in-edn}]
@@ -110,7 +137,7 @@
 (deftest a-person-confirms-an-llm-claim-on-its-triple
   (with-project
     (fn [_ dir]
-      (session/write-draft! dir "p" (done (dissoc answers "free-note")) {:by "Ann" :model "Claude"})
+      (draft! dir "p" (done (dissoc answers "free-note")) {:by "Ann" :model "Claude"})
       (session/record-page! dir "p")
       (let [path (session/store-path dir "decisions")
             n    (session/confirm! path :s1.p.claim/store.sql {:by "Ann" :model "M" :basis "Checked: SQLite fits too."})
@@ -153,33 +180,37 @@
 (deftest a-page-isnt-drafted-before-done
   (with-page one-question
     (fn [_ dir]
-      (is (thrown-with-msg? Exception #"isn't done"
-                            (session/write-draft! dir "p" {"done" false "decisions" {"d" (a "x" 1)}} {:by "Ann" :model "M"})))
+      (spit (io/file dir "decisions.jsonl") (str (json/generate-string {"page" "p" "id" "d" "value" "x" "rev" 1 "at" "t"}) "\n"))
+      (is (thrown-with-msg? Exception #"isn't done" (session/write-draft! dir "p" {:by "Ann" :model "M"})))
       (is (not (fs/exists? (session/draft-path dir "p")))))))
 
-(defn- spoil-decisions-draft!
-  "Gives the page's drafted decisions claims a confidence the usage lacks, so that store refuses the page
-  after the draft accepted it: the draft checks the values a page can give, the store everything."
+(defn- spoil-decisions-additions!
+  "Writes additions holding the LLM's decisions claim with a confidence the usage lacks: the additions check
+  passes it (it only adds), the store refuses it, after the page's other store took its entries in the build."
   [dir page]
-  (let [path (session/draft-path dir page)]
-    (spit path (pr-str (update-in (edn/read-string (slurp path)) [:claims "decisions"]
-                                  (partial mapv #(cond-> % (map? %) (assoc :rating/confidence :bogus))))))))
+  (spit (session/additions-path dir page)
+        (pr-str {:entities {"decisions" [{:name (keyword (str "s." page) "d.z")}]}
+                 :claims {"decisions" [{:name (keyword (str "s." page ".claim") "d.z") :rdf/subject [:name (keyword (str "s." page) "d")]
+                                        :rdf/predicate :claim/resolves :rdf/object [:name (keyword (str "s." page) "d.z")]
+                                        :claim/by "M" :claim/origin :llm :claim/at #inst "2026-12-12" :claim/basis ["z"]
+                                        :rating/confidence :bogus}]}})))
 
 (deftest a-refused-entry-writes-nothing-in-any-store
   (with-page
     {:rev 1 :kind "decisions" :questions {"a" {:kind "assumptions" :options {"x" {}}} "d" {:options {"x" {}}}}}
     (fn [_ dir]
-      (session/write-draft! dir "p" (done {"a" (a "x" 1) "d" (a "x" 1)}) {:by "Ann" :model "M"})
-      (spoil-decisions-draft! dir "p")
+      (draft! dir "p" (done {"a" (a "x" 1) "d" (a "x" 1)}) {:by "Ann" :model "M"})
+      (spoil-decisions-additions! dir "p")
       (is (thrown? Exception (session/record-page! dir "p")))
       (is (empty? (filter #(re-find #"\.edn$" (str %)) (fs/list-dir (io/file dir "rdf") "{assumptions,decisions}*")))
           "no store, staged copy or snapshot left")
       (testing "the fixed page records in full"
-        (session/write-draft! dir "p" (done {"a" (a "x" 1) "d" (a "x" 1) "d-confidence" (a "low" 1)})
+        (fs/delete (session/additions-path dir "p"))
+        (draft! dir "p" (done {"a" (a "x" 1) "d" (a "x" 1) "d-confidence" (a "low" 1)})
                               {:by "Ann" :model "M"})
         (is (= ["assumptions" "decisions"] (session/record-page! dir "p")))
         (is (= 1 (count (rs/reifiers (session/store-path dir "assumptions")))))
-        (is (empty? (fs/glob (io/file dir "rdf") "*staging*")) "no staged file left")))))
+        (is (empty? (fs/glob (io/file dir "rdf") "*.build*")) "no staged file left")))))
 
 (deftest a-stores-existing-entries-survive-a-refused-page
   (with-page
@@ -190,8 +221,8 @@
                          :claims {"decisions" [own-llm-claim]}}))
         (session/record-llm! dir f "M"))
       (let [before (slurp (session/store-path dir "decisions"))]
-        (session/write-draft! dir "p" (done {"a" (a "x" 1) "d" (a "x" 1)}) {:by "Ann" :model "M"})
-        (spoil-decisions-draft! dir "p")
+        (draft! dir "p" (done {"a" (a "x" 1) "d" (a "x" 1)}) {:by "Ann" :model "M"})
+        (spoil-decisions-additions! dir "p")
         (is (thrown? Exception (session/record-page! dir "p")))
         (is (= before (slurp (session/store-path dir "decisions"))))
         (is (not (fs/exists? (session/store-path dir "assumptions"))))))))
@@ -199,7 +230,7 @@
 (deftest names-written-twice-are-refused
   (with-page one-question
     (fn [_ dir]
-      (session/write-draft! dir "p" (done {"d" (a "x" 1)}) {:by "Ann" :model "M"})
+      (draft! dir "p" (done {"d" (a "x" 1)}) {:by "Ann" :model "M"})
       (spit (session/additions-path dir "p")
             (pr-str {:entities {"decisions" [{:name :s.p/z :description "one"} {:name :s.p/z :description "two"}]}}))
       (is (thrown-with-msg? Exception #"Names would merge" (session/record-page! dir "p")))
@@ -208,7 +239,7 @@
 (deftest two-people-confirm-one-claim
   (with-page one-question
     (fn [_ dir]
-      (session/write-draft! dir "p" (done {"d" (a "x" 1)}) {:by "Ann" :model "M"})
+      (draft! dir "p" (done {"d" (a "x" 1)}) {:by "Ann" :model "M"})
       (session/record-page! dir "p")
       (let [path (session/store-path dir "decisions")]
         (is (= :s.p.claim/d.y.confirmed-by-Ann (session/confirm! path :s.p.claim/d.y {:by "Ann" :model "M" :basis "first"})))
@@ -226,7 +257,7 @@
 (deftest promotion-is-all-or-nothing
   (with-page one-question
     (fn [root dir]
-      (session/write-draft! dir "p" (done {"d" (a "x" 1)}) {:by "Ann" :model "M"})
+      (draft! dir "p" (done {"d" (a "x" 1)}) {:by "Ann" :model "M"})
       (session/record-page! dir "p")
       (let [project (str (io/file root "store" "decisions.edn"))
             from    (session/store-path dir "decisions")]
@@ -244,7 +275,7 @@
   (testing "#=curate's `record` un-asserts a claim by naming it: {:name n :rdf/asserted false}"
     (with-pages {"p" two-kinds}
       (fn [root dir]
-        (session/write-draft! dir "p" (done {"d" (a "x" 1)}) {:by "Ann" :model "M"})
+        (draft! dir "p" (done {"d" (a "x" 1)}) {:by "Ann" :model "M"})
         (session/record-page! dir "p")
         (let [path (session/store-path dir "decisions")
               f    (str (io/file root "unassert.edn"))]
@@ -252,40 +283,33 @@
           (is (= path (session/record-entries! path f "M")))
           (is (not (:asserted? (first (filter #(= :s.p.claim/d.x (:name %)) (rs/reifiers path)))))))))))
 
-(deftest a-stale-staging-file-from-a-killed-run-doesnt-block
+(deftest a-stale-build-file-from-a-killed-run-doesnt-block
   (with-pages {"p" two-kinds}
     (fn [_ dir]
-      (session/write-draft! dir "p" (done {"a" (a "x" 1) "d" (a "x" 1)}) {:by "Ann" :model "M"})
+      (draft! dir "p" (done {"a" (a "x" 1) "d" (a "x" 1)}) {:by "Ann" :model "M"})
       (io/make-parents (session/store-path dir "decisions"))
-      (spit (str (io/file dir "rdf" "decisions.staging.edn")) "{:usage \"x\" :log []}")
+      (spit (str (io/file dir "rdf" "decisions.build.edn")) "{:usage \"x\" :log []}")
       (is (= ["assumptions" "decisions"] (session/record-page! dir "p"))))))
 
 (deftest two-pages-recorded-at-once-both-land
-  (testing "two processes (here threads) record two pages to the same two stores: neither entry may be lost"
+  (testing "two processes (here threads) record two pages at once: each build holds the session's lock, so both land"
     (with-pages {"p" two-kinds "q" two-kinds}
       (fn [_ dir]
-        (session/write-draft! dir "p" (done {"a" (a "x" 1) "d" (a "x" 1)}) {:by "Ann" :model "M"})
-        (session/write-draft! dir "q" (done {"a" (a "y" 1) "d" (a "y" 1)}) {:by "Ann" :model "M"})
-        (session/record-page! dir "p")   ; both stores exist, so the race is copy, record, move
-        (session/write-draft! dir "p" (done {"a" (a "x" 1) "d" (a "x" 1)}) {:by "Ann" :model "M"})
-        (let [results (doall (map deref [(future (try (session/record-page! dir "q") (catch Exception e e)))
-                                         (future (try (session/write-stores!
-                                                       {(session/store-path dir "decisions") [{:name :s.r/z}]
-                                                        (session/store-path dir "assumptions") [{:name :s.r/w}]} {})
-                                                      (catch Exception e e)))]))
+        (draft! dir "p" (done {"a" (a "x" 1) "d" (a "x" 1)}) {:by "Ann" :model "M"})
+        (draft! dir "q" (done {"a" (a "y" 1) "d" (a "y" 1)}) {:by "Ann" :model "M"})
+        (let [results (doall (map deref [(future (try (session/record-page! dir "p") (catch Exception e e)))
+                                         (future (try (session/record-page! dir "q") (catch Exception e e)))]))
               names   (set (rs/q (session/store-path dir "decisions") '[:find [?n ...] :where [_ :name ?n]]))]
-          (testing "each write either landed or was refused, never silently dropped"
-            (is (= (count (remove #(instance? Exception %) results))
-                   (count (filter identity [(names :s.q.claim/d.y) (names :s.r/z)])))
-                (str "results " (mapv #(if (instance? Exception %) (ex-message %) %) results)
-                     ", present: q " (boolean (names :s.q.claim/d.y)) " r " (boolean (names :s.r/z))))))))))
+          (is (not-any? #(instance? Exception %) results) (pr-str (map #(if (instance? Exception %) (ex-message %) %) results)))
+          (is (and (names :s.p.claim/d.x) (names :s.q.claim/d.y)))
+          (is (= ["record-page" "record-page"] (map :cmd (ai-behaviors.rdf.inputs/read-log dir)))))))))
 
 (deftest a-draft-without-a-model-is-refused-with-a-reason
   (with-pages {"p" two-kinds}
     (fn [_ dir]
-      (session/write-draft! dir "p" (done {"d" (a "x" 1)}) {:by "Ann" :model "M"})
+      (draft! dir "p" (done {"d" (a "x" 1)}) {:by "Ann" :model "M"})
       (spit (session/draft-path dir "p") (pr-str (dissoc (read-string (slurp (session/draft-path dir "p"))) :model)))
-      (is (thrown-with-msg? Exception #"re-run draft" (session/record-page! dir "p")))
+      (is (thrown-with-msg? Exception #"run draft" (session/record-page! dir "p")))
       (is (not (fs/exists? (session/store-path dir "decisions")))))))
 
 ;; ---------------------------------------------------------------- review and promotion
@@ -308,7 +332,7 @@
 (deftest review-refuses-a-claim-in-the-users-name
   (with-page one-question
     (fn [root dir]
-      (session/write-draft! dir "p" (done {"d" (a "x" 1)}) {:by "Ann" :model "M"})
+      (draft! dir "p" (done {"d" (a "x" 1)}) {:by "Ann" :model "M"})
       (session/record-page! dir "p")
       (let [path   (session/store-path dir "decisions")
             f      (str (io/file root "review.edn"))
@@ -323,7 +347,7 @@
 (deftest promotion-names-only-what-the-store-has-and-carries-confirmations
   (with-page one-question
     (fn [root dir]
-      (session/write-draft! dir "p" (done {"d" (a "x" 1)}) {:by "Ann" :model "M"})
+      (draft! dir "p" (done {"d" (a "x" 1)}) {:by "Ann" :model "M"})
       (session/record-page! dir "p")
       (let [from    (session/store-path dir "decisions")
             project (str (io/file root "store" "decisions.edn"))
@@ -408,7 +432,7 @@
     (fn [_ dir]
       (let [path (session/store-path dir "decisions")]
         (testing "confirming the claim and giving the rating the other value"
-          (session/write-draft! dir "p" (done {"c" (a "confirm" 1) "r" (a "essentiality/accidental" 1) "r-confidence" (a "medium" 1)})
+          (draft! dir "p" (done {"c" (a "confirm" 1) "r" (a "essentiality/accidental" 1) "r-confidence" (a "medium" 1)})
                                 {:by "Ann" :model "M"})
           (session/record-page! dir "p")
           (let [rs (by-name path)]
@@ -421,7 +445,7 @@
 (deftest a-page-rejects-a-claim-proposal
   (with-proposals
     (fn [_ dir]
-      (session/write-draft! dir "p" (done {"c" (a "reject" 1)}) {:by "Ann" :model "M"})
+      (draft! dir "p" (done {"c" (a "reject" 1)}) {:by "Ann" :model "M"})
       (session/record-page! dir "p")
       (is (true? (get-in (by-name (session/store-path dir "decisions"))
                          [:s.llm.claim/q.x.rejected-by-Ann :annotations :claim/rejected]))))))
@@ -444,15 +468,15 @@
 
 (deftest a-proposal-without-a-store-is-refused-by-name
   (is (thrown-with-msg? clojure.lang.ExceptionInfo #"store"
-                        (#'session/stores-context "/nonexistent" {1 {:proposals {"c" {:name :s.llm.claim/x}}}}))))
+                        (#'session/stores-context #(str "/nonexistent/" % ".edn") {1 {:proposals {"c" {:name :s.llm.claim/x}}}}))))
 
 (deftest a-page-confirming-what-chat-already-confirmed-still-records-the-rest
   (with-proposals
    (fn [_ dir]
      (let [path (session/store-path dir "decisions")]
        (session/confirm! path :s.llm.claim/q.x {:by "Ann" :model "M" :basis "said so in chat"})
-       (session/write-draft! dir "p" {"done" true "decisions" {"c" (a "confirm" 1) "r" (a "essentiality/accidental" 1)
-                                                               "r-confidence" (a "low" 1)}}
+       (draft! dir "p" {"c" (a "confirm" 1) "r" (a "essentiality/accidental" 1)
+                                                               "r-confidence" (a "low" 1)}
                              {:by "Ann" :model "M"})
        (session/record-page! dir "p")
        (is (contains? (set (map :name (rs/reifiers path))) :s.llm.rating/q.x.rated-by-Ann)
@@ -473,7 +497,7 @@
   (spit (io/file dir (str page "@1.claims.edn"))
         (pr-str {:rev 1 :kind "decisions"
                  :proposals {"c" {:store "decisions" :name :s.llm.claim/q.x} "r" {:store "decisions" :name :s.llm.rating/q.x}}}))
-  (let [d (session/write-draft! dir page (done answers) {:by "Ann" :model "M"})]
+  (let [d (draft! dir page (done answers) {:by "Ann" :model "M"})]
     (session/record-page! dir page)
     d))
 
@@ -578,7 +602,7 @@
         (finally (fs/delete-tree root))))))
 
 (defn- record-p! [dir answers]
-  (session/write-draft! dir "p" {"done" true "decisions" answers} {:by "Ann" :model "M"})
+  (draft! dir "p" answers {:by "Ann" :model "M"})
   (session/record-page! dir "p"))
 
 (deftest leave-open-records-into-a-real-bugs-store
@@ -598,9 +622,9 @@
     (fn [_ dir] (is (= ["decisions"] (record-p! dir {"f" (a1 "fix")}))))))
 
 (deftest a-confidence-or-condition-the-usage-lacks-is-refused-by-the-draft-naming-it
-  (with-real-usages finding-sidecar
-    (fn [_ dir]
-      (doseq [[id v] [["f-confidence" "HIGH"] ["f-confidence" "sure"] ["condition" "sleepy"] ["condition" "Focused"]]]
+  (doseq [[id v] [["f-confidence" "HIGH"] ["f-confidence" "sure"] ["condition" "sleepy"] ["condition" "Focused"]]]
+    (with-real-usages finding-sidecar   ; a session each: a page's earlier answers stay in its log, as html-channel's do
+      (fn [_ dir]
         (let [msg (try (record-p! dir {"f" (a1 "fix") id (a1 v)}) nil (catch Exception e (ex-message e)))]
           (is (and msg (re-find (re-pattern id) msg) (not (re-find #"fit the usage" msg)))
               (str id "=" v ": refused naming " id "? got " (pr-str (some-> msg (subs 0 (min 160 (count msg))))))))))))
@@ -617,7 +641,7 @@
         sc   (fn [page] (assoc finding-sidecar :page page :proposals {"r" {:store "decisions" :name :s.llm.rating/x}}))
         page! (fn [page answers]
                 (spit (io/file dir (str page "@1.claims.edn")) (pr-str (sc page)))
-                (session/write-draft! dir page {"done" true "decisions" answers} {:by "Ann" :model "M"})
+                (draft! dir page answers {:by "Ann" :model "M"})
                 (session/record-page! dir page))]
     (try
       (fs/copy-tree sma-usages (io/file root "usages"))
@@ -650,7 +674,7 @@
               (pr-str {:page "q" :rev 1 :kind "decisions"
                        :questions {"c" {:description "Bug f: fixed?" :fixes :s.p.bug/f
                                         :options {"fixed" {:description "Fixed: guarded X" :bug :fixed} "no" {}}}}}))
-        (session/write-draft! dir "q" {"done" true "decisions" {"c" (a1 "fixed")}} {:by "Ann" :model "M"})
+        (draft! dir "q" {"c" (a1 "fixed")} {:by "Ann" :model "M"})
         (is (= ["bugs"] (session/record-page! dir "q")))
         (is (empty? (affects)) "the bug no longer affects the draft")
         (is (= ["Fixed: guarded X"] (rs/q path '[:find [?f ...] :where [?b :name :s.p.bug/f] [?b :bug/fix ?f]])))
@@ -681,7 +705,7 @@
       (let [path  (session/store-path dir "bugs")
             page! (fn [page sc answers]
                     (spit (io/file dir (str page "@1.claims.edn")) (pr-str (assoc sc :page page)))
-                    (session/write-draft! dir page {"done" true "decisions" answers} {:by "Ann" :model "M"})
+                    (draft! dir page answers {:by "Ann" :model "M"})
                     (session/record-page! dir page))
             fix   #(set (rs/q path '[:find [?f ...] :where [?b :name :s.p.bug/f] [?b :bug/fix ?f]]))]
         (page! "q" {:rev 1 :kind "decisions"

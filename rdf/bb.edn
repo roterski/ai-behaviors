@@ -6,8 +6,8 @@
  :bbin/bin {ai-behaviors-rdf {:main-opts ["-m" "ai-behaviors.rdf.cli"]}}
  :tasks {run-tests {:doc         "Runs the tool's test namespaces; exits 1 on any failure or error"
                     :extra-paths ["test"]
-                    :requires    ([clojure.test :as t] [ai-behaviors.rdf.draft-test] [ai-behaviors.rdf.session-test])
-                    :task        (let [{:keys [fail error]} (t/run-tests 'ai-behaviors.rdf.draft-test 'ai-behaviors.rdf.session-test)]
+                    :requires    ([clojure.test :as t] [ai-behaviors.rdf.draft-test] [ai-behaviors.rdf.session-test] [ai-behaviors.rdf.rebuild-test])
+                    :task        (let [{:keys [fail error]} (t/run-tests 'ai-behaviors.rdf.draft-test 'ai-behaviors.rdf.session-test 'ai-behaviors.rdf.rebuild-test)]
                                    (System/exit (min 1 (+ fail error))))}
          test      {:doc  "The #rdf tool's tests, against simple-made-automated's usages: needs SMA_HOME"
                     :requires ([babashka.fs :as fs])

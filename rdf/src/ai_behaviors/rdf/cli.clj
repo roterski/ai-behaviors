@@ -2,7 +2,6 @@
   "ai-behaviors-rdf: #rdf's tool. Run with no arguments for usage."
   (:require [babashka.pods :as pods]
             [babashka.process :refer [shell]]
-            [cheshire.core :as json]
             [clojure.edn :as edn]
             [clojure.pprint :refer [pprint]]
             [clojure.string :as str]))
@@ -10,15 +9,20 @@
 (def usage
   "Usage: ai-behaviors-rdf <command> …
 
-  draft <session-dir> <page> <answers.json> --model NAME [--by NAME]
-      Drafts the page's answers into <session-dir>/rdf/<page>.draft.edn, from its <page>@<rev>.claims.edn sidecars.
-      answers.json: get_decisions' or html-channel wait's JSON, with done true. --by defaults to git's user.name.
+  draft <session-dir> <page> --model NAME [--by NAME]
+      Drafts the page's answers, as of the reader's last Done in <session-dir>/decisions.jsonl, into
+      <session-dir>/rdf/<page>.draft.edn, from its <page>@<rev>.claims.edn sidecars. --by defaults to git's user.name.
       Prints what the draft leaves out: deferred, moot, ruled-out, answers for the LLM to add, unlisted answers,
       proposals' answers and bugs' closings already recorded, and others' claims a closed bug still has.
   record-page <session-dir> <page>
-      Records the draft, plus <session-dir>/rdf/<page>.additions.edn if it exists, then check!s each store.
+      Records the page as drafted, plus <session-dir>/rdf/<page>.additions.edn if it exists (kept with the input,
+      then removed: a page recorded again takes the additions written for it then). Rebuilds the stores.
   record-llm <session-dir> <claims.edn> --model NAME
-      Records the LLM's own claims, each stated by NAME ({:entities {kind [...]} :claims {kind [...]}}), then check!s each store.
+      Records the LLM's own claims, each stated by NAME ({:entities {kind [...]} :claims {kind [...]}}). Rebuilds the stores.
+  withdraw <session-dir> <n>
+      Takes back input n of the session's log, a confirm or record on a session store: builds skip it from then on.
+  build <session-dir>
+      Rebuilds the session's stores from its logs, adding nothing: after a usage changed, say.
   promote <session-store> <project-store> <renames.edn>
       Copies the names renames.edn maps ({session-name plain-name}) into the project store, under plain names.
   confirm <store> <claim-name> --by NAME --model MODEL [--confidence low|medium|high] [--basis TEXT]
@@ -28,6 +32,8 @@
       Records the entries ([entry …]) the user directs in review, then check!s the store: changes to recorded
       entries, and new claims and ratings as NAME's own (origin :llm), for the user to confirm.
 
+  A session's stores are built from its logs, never edited: every write above to one, confirm and record included,
+  is logged in <session-dir>/rdf/inputs.jsonl and rebuilds them all, or changes nothing.
   Usages: the project's usages/<kind>.edn, else $SMA_HOME/usages/<kind>.edn.")
 
 (defn- load-datahike!
@@ -44,21 +50,23 @@
   (let [{:keys [exit out]} (shell {:out :string :err :string :continue true} "git config user.name")]
     (when (zero? exit) (not-empty (str/trim out)))))
 
-(defn- page-state [path] (json/parse-string (slurp path)))
-
 (defn- run [[cmd & args]]
   (let [[pos {:keys [by model basis confidence]}] (opts args)
         s #(ns-resolve 'ai-behaviors.rdf.session %)]
     (case cmd
-      "draft"       (let [[dir page file] pos
+      "draft"       (let [[dir page] pos
                           by (or by (git-user) (throw (ex-info "--by is needed: git has no user.name" {})))]
-                      (when-not (and dir page file model) (throw (ex-info usage {})))
-                      (pprint (select-keys ((s 'write-draft!) dir page (page-state file) {:by by :model model})
+                      (when-not (and dir page model) (throw (ex-info usage {})))
+                      (pprint (select-keys ((s 'write-draft!) dir page {:by by :model model})
                                            [:deferred :moot :ruled-out :for-llm :unlisted :already :still-affecting])))
       "record-page" (let [[dir page] pos] (pprint ((s 'record-page!) dir page)))
       "record-llm"  (let [[dir file] pos]
                       (when-not (and dir file model) (throw (ex-info usage {})))
                       (pprint ((s 'record-llm!) dir file model)))
+      "build"       (let [[dir] pos] (pprint ((s 'rebuild!) dir)))
+      "withdraw"    (let [[dir n] pos]
+                      (when-not (and dir (some-> n parse-long)) (throw (ex-info usage {})))
+                      (pprint ((s 'withdraw!) dir (parse-long n))))
       "promote"     (let [[from to file] pos] (pprint ((s 'promote!) from to (edn/read-string (slurp file)))))
       "confirm"     (let [[store claim] pos]
                       (when-not (and store claim by model) (throw (ex-info usage {})))

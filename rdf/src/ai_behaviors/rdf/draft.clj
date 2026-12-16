@@ -277,10 +277,23 @@
   (let [[xs xp xo] (:triple x)]
     (if (rating? p) (and (= s xs) (= p xp)) (= [s p o] [xs xp xo]))))
 
+(defn- later?
+  "Whether reifier `x` (as rdf-star/reifiers gives it) was stated after entry `act`: by :claim/at, strictly."
+  [x act]
+  (let [t (get-in x [:annotations :claim/at])]
+    (boolean (and (inst? t) (inst? (:claim/at act)) (pos? (compare t (:claim/at act)))))))
+
+(defn- superseded
+  "`act` as an answer a later one of the person's overrides: stated, but no longer standing."
+  [act]
+  (if (true? (:claim/rejected act)) (assoc act :claim/rejected false) (assoc act :rdf/asserted false)))
+
 (defn- restatement
-  "The person's act `act` on a proposal's triple `t`, as a re-rating (rating.edn): their other standing acts
-  on the same matter in `proposed` are withdrawn in the same entry (un-asserted; a rejection un-rejected),
-  and an earlier record of `act` itself is restated under its name rather than duplicated.
+  "The person's act `act` on a proposal's triple `t`, as a re-rating (rating.edn): the latest of their acts on the
+  same matter stands. Their other standing acts in `proposed` stated before `act` are withdrawn in the same entry
+  (un-asserted; a rejection un-rejected); when one stated after `act` stands (a page recorded again keeps its place
+  in the build, so a later page may have answered since), `act` is recorded superseded, withdrawing nothing.
+  Equal times: `act`, the later page, wins. An earlier record of `act` itself is restated under its name rather than duplicated.
   Each person's act keeps one name (.confirmed-by-, .rejected-by-, .rated-by-), so changing an answer toggles them.
   A restated act's basis replaces its earlier one: the earlier values it doesn't repeat are retracted
   in the same entry ([:db/retract …]; the store's log keeps them), as :claim/basis is a list that recording adds to.
@@ -292,11 +305,15 @@
                                (same-matter? t %))
                          (vals proposed))
         earlier  (some #(when (= (:name act) (:name %)) %) mine)
-        withdraw (for [x mine :when (and (not= (:name act) (:name x)) (in-force? asserting x))]
-                   (if (true? (get-in x [:annotations :claim/rejected]))
-                     {:name (:name x) :claim/rejected false}
-                     {:name (:name x) :rdf/asserted false}))
-        restate? (not (and earlier (in-force? asserting earlier)))
+        others   (filter #(and (not= (:name act) (:name %)) (in-force? asserting %)) mine)
+        newer?   (some #(later? % act) others)
+        act      (if newer? (superseded act) act)
+        withdraw (when-not newer?
+                   (for [x others]
+                     (if (true? (get-in x [:annotations :claim/rejected]))
+                       {:name (:name x) :claim/rejected false}
+                       {:name (:name x) :rdf/asserted false})))
+        restate? (not (and earlier (in-force? asserting earlier) (not newer?)))
         stale    (when (and earlier restate?)
                    (for [b (get-in earlier [:annotations :claim/basis]) :when (not (some #{b} (:claim/basis act)))]
                      [:db/retract [:name (:name act)] :claim/basis b]))]

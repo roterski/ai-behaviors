@@ -1,12 +1,17 @@
 (ns ai-behaviors.rdf.session
   "A session's stores: ai/html-channel/<session>/rdf/<kind>.edn, one per kind of claim, each speaking the usage
   of that kind: the project's usages/<kind>.edn, else $SMA_HOME/usages/<kind>.edn, a simple-made-automated checkout.
-  Page and LLM records write only the session's own directory; `promote!`, `confirm!` and `record-entries!`
-  write the store they are given (#=curate).
-  Session stores are written only through this namespace: its staged writes hold <dir>/writes.lock,
-  which rdf-star-store's own record! doesn't take, so a direct record! during one would be lost.
-  Every write is followed by rdf-star's check! of the store written (R-checked is the project's; this is the session's)."
+
+  The stores are a build, never edited in place: every write (record-page, record-llm, and #=curate's confirm and
+  record on a session store) adds one input to the session's input log (see `inputs`), rebuilds every store
+  from that log and html-channel's answers into empty copies, and swaps them in only once each is recorded and
+  checked; one that can't be built changes nothing. So a page answered again and recorded again leaves its final
+  answers only, its earlier ones in the logs. A person's acts on one proposal answered on several pages resolve
+  by time: the latest stands, and the others are recorded withdrawn or superseded (draft/restatement).
+  The input log holds the record of what was said; the stores, its current state.
+  `promote!`, and `confirm!` and `record-entries!` on any other store, write the store they're given (#=curate)."
   (:require [ai-behaviors.rdf.draft :as draft]
+            [ai-behaviors.rdf.inputs :as inputs]
             [babashka.fs :as fs]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
@@ -43,13 +48,31 @@
 (defn draft-path [session-dir page] (str (io/file session-dir "rdf" (str page ".draft.edn"))))
 (defn additions-path [session-dir page] (str (io/file session-dir "rdf" (str page ".additions.edn"))))
 
+(defn session-store
+  "[session-dir kind] when `path` is a session's store, <root>/ai/html-channel/<s>/rdf/<kind>.edn; else nil."
+  [path]
+  (let [p   (fs/absolutize path)
+        rdf (fs/parent p)
+        dir (some-> rdf fs/parent)
+        [_ kind] (re-find #"^([^.]+)\.edn$" (str (fs/file-name p)))]
+    (when (and kind dir (= "rdf" (str (fs/file-name rdf)))
+               (try (project-root dir) true (catch clojure.lang.ExceptionInfo _ false)))
+      [(str dir) kind])))
+
+(defn- sidecar-files
+  "{rev path} of `page`'s <page>@<rev>.claims.edn in `dir`, up to revision `upto` (every one when nil)."
+  [dir page upto]
+  (into {} (for [f (fs/glob dir (str page "@*.claims.edn"))
+                 :let [rev (some-> (re-find #"@(\d+)\.claims\.edn$" (str f)) second parse-long)]
+                 :when (and rev (or (nil? upto) (<= rev upto)))]
+             [rev (str f)])))
+
 (defn sidecars
-  "{rev sidecar} of every <page>@<rev>.claims.edn in `session-dir`."
-  [session-dir page]
-  (into {} (for [f (fs/glob session-dir (str page "@*.claims.edn"))
-                 :let [rev (parse-long (second (re-find #"@(\d+)\.claims\.edn$" (str f))))]
-                 :when rev]
-             [rev (edn/read-string (slurp (fs/file f)))])))
+  "{rev sidecar} of `page`'s <page>@<rev>.claims.edn in `session-dir`, up to revision `upto` if given:
+  a draft reads those of the revisions up to the one the reader clicked Done on, not one the LLM wrote since."
+  ([session-dir page] (sidecars session-dir page nil))
+  ([session-dir page upto]
+   (update-vals (sidecar-files session-dir page upto) #(edn/read-string (slurp %)))))
 
 (defn- spit-edn [path x]
   (io/make-parents path)
@@ -59,14 +82,15 @@
   (if (fs/exists? path) (set (rs/q path '[:find [?n ...] :where [_ :name ?n]])) #{}))
 
 (defn- stores-context
-  "What `draft` reads from the session's stores: those the proposals of `scs` ({rev sidecar}) name, and bugs,
-  where findings record bugs and close them. {:proposed {name reifier} :known {kind #{names}}
+  "What `draft` reads from the stores `path-of` ({kind → path}) names: those the proposals of `scs`
+  ({rev sidecar}) name, and bugs, where findings record bugs and close them.
+  {:proposed {name reifier} :known {kind #{names}}
   :asserting #{names of reifiers asserting their triple themselves}
   :affecting {bug {asserted :bug/affects reifier's name, who stated it}} :fix-of {bug #{its :bug/fix}}};
   a store not yet there has none."
-  [session-dir scs]
+  [path-of scs]
   (let [kinds     (distinct (cons "bugs" (for [[_ sc] scs [id p] (:proposals sc)] (draft/proposal-store id p))))
-        paths     (into {} (for [k kinds :let [path (store-path session-dir k)] :when (fs/exists? path)] [k path]))
+        paths     (into {} (for [k kinds :let [path (path-of k)] :when (fs/exists? path)] [k path]))
         reifiers  (into {} (for [[k path] paths] [k (rs/reifiers path)]))
         asserting (into #{} (for [[_ path] paths
                                   n (rs/q path '[:find [?n ...] :where [?r :rdf/asserted true] [?r :name ?n]])]
@@ -83,22 +107,6 @@
                   (reduce (fn [m [bug f]] (update m bug (fnil conj #{}) f)) {}
                           (rs/q path '[:find ?n ?f :where [?b :bug/fix ?f] [?b :name ?n]]))
                   {})}))
-
-(defn write-draft!
-  "Drafts the entries for `page`'s answers and writes them to the page's draft file. Returns the draft.
-  `state` is the page's state as html-channel gives it (get_decisions, wait): {\"done\" … \"decisions\" {…}}.
-  Throws when the reader hasn't clicked Done (#html: no acting before Done), or the page has no sidecar."
-  [session-dir page state {:keys [by model]}]
-  (when-not (true? (get state "done"))
-    (throw (ex-info (str page " isn't done: its answers are drafted only after the reader clicks Done") {:page page})))
-  (let [scs (sidecars session-dir page)]
-    (when (empty? scs)
-      (throw (ex-info (str "No " page "@<rev>.claims.edn in " session-dir ": #rdf writes one with each revision") {:page page})))
-    (let [d (draft/draft (merge {:session (session-id session-dir) :page page :answers (get state "decisions")
-                                 :sidecars scs :by by :model model}
-                                (stores-context session-dir scs)))]
-      (spit-edn (draft-path session-dir page) d)
-      d)))
 
 (defn- name-problems
   "Names `writes` ({store-path entries}) would write twice, or, when `new-names?`, that their store already has
@@ -135,6 +143,14 @@
              :when p]
          {:name (:name e) :problem p})))
 
+(defn- refuse-names! [writes existing new-names? updates]
+  (when-let [ps (seq (name-problems writes existing new-names? updates))]
+    (throw (ex-info (str "Names would merge: " (pr-str (vec ps))) {:problems (vec ps)}))))
+
+(defn- refuse-review! [writes existing model]
+  (when-let [ps (seq (mapcat (fn [[path es]] (review-problems (existing path) model es)) writes))]
+    (throw (ex-info (str "Review can't write: " (pr-str (vec ps))) {:problems (vec ps)}))))
+
 (defn- staging-path [path] (str/replace path #"\.edn$" ".staging.edn"))
 (defn- state-path [path] (str/replace path #"\.edn$" ".state.edn"))
 (defn- staged-files [tmp] [tmp (state-path tmp) (str tmp ".lock")])
@@ -160,33 +176,33 @@
     (f)))
 
 (defn write-stores!
-  "Records each store's entries of `writes` ({store-path [entries]}) as one entry, and check!s it.
+  "Records each store's entries of `writes` ({store-path [entries]}) as one entry, and check!s it:
+  the project's stores (promote!, and #=curate's confirm and record outside a session).
   All or nothing: one store is written in one record!, which writes nothing when it refuses;
   several are staged in copies beside them (.staging.edn: a store's usage path is relative to it),
   and the copies replace the stores only once every one is recorded and checked.
   Every write holds its stores' directories locked from its name check to its last move, so two writers
   never stage from the same copy; a staged copy a killed run left is cleared first.
-  Options: `:usages` {store-path usage-path} creates a store not yet there;
   `:review` {:model m} marks review's writes, which may name recorded entries and are held to `review-problems`;
-  every other write refuses names already in their store, but `:updates`, the names it restates on purpose
-  (a page's re-rating: draft's :updates).
+  every other write refuses names already in their store.
+  Pre (else throws, writing nothing): every store exists, and none is a session's (those are built: see the ns doc).
   Throws, writing nothing, on a name written twice, an existing name outside review (see `name-problems`),
   or a review entry `review-problems` refuses. Returns the store paths written."
-  [writes {:keys [usages review updates]}]
+  [writes {:keys [review]}]
   (let [writes (into (sorted-map) (filter (comp seq val)) writes)]
+    (doseq [path (keys writes)]
+      (when (session-store path)
+        (throw (ex-info (str path " is a session's store, built from its input log: write it with record-page, record-llm, "
+                             "confirm or record") {:path path})))
+      (when-not (fs/exists? path)
+        (throw (ex-info (str "No store at " path) {:path path}))))
     (with-dirs-locked (map #(str (fs/parent (fs/absolutize %))) (keys writes))
       (fn []
         (let [existing (into {} (for [path (keys writes)] [path (existing-names path)]))]
-          (when-let [ps (seq (name-problems writes existing (not review) (set updates)))]
-            (throw (ex-info (str "Names would merge: " (pr-str (vec ps))) {:problems (vec ps)})))
-          (when-let [ps (and review (seq (mapcat (fn [[path es]] (review-problems (existing path) (:model review) es))
-                                                 writes)))]
-            (throw (ex-info (str "Review can't write: " (pr-str (vec ps))) {:problems (vec ps)}))))
+          (refuse-names! writes existing (not review) #{})
+          (when review (refuse-review! writes existing (:model review))))
         (if (= 1 (count writes))
           (let [[path es] (first writes)]
-            (when-not (fs/exists? path)
-              (io/make-parents path)
-              (rs/init! path (get usages path) recorder))
             (rs/record! path (vec es) recorder)
             (rs/check! path))
           (let [staged (into {} (for [[path _] writes] [path (staging-path path)]))
@@ -194,10 +210,7 @@
             (clear!)
             (try
               (doseq [[path es] writes :let [tmp (staged path)]]
-                (io/make-parents path)
-                (if (fs/exists? path)
-                  (fs/copy path tmp {:replace-existing true})
-                  (rs/init! tmp (get usages path) recorder))
+                (fs/copy path tmp {:replace-existing true})
                 (rs/record! tmp (vec es) recorder)
                 (rs/check! tmp))
               (doseq [[path tmp] staged]
@@ -206,46 +219,326 @@
               (finally (clear!)))))))
     (vec (keys writes))))
 
-(defn- record-kinds!
-  "Records `entities` and `claims` ({kind [...]}) into the session's stores, each kind's as one entry,
-  creating a store from its kind's usage the first time (see `write-stores!`: all or nothing); `updates` are names
-  it restates on purpose. Returns the kinds."
-  [session-dir {:keys [entities claims]} & [updates]]
-  (let [root  (project-root session-dir)
-        kinds (sort (set (concat (keys entities) (keys claims))))
-        path  #(store-path session-dir %)]
-    (write-stores! (into {} (for [k kinds] [(path k) (concat (get entities k) (get claims k))]))
-                   {:usages  (into {} (for [k kinds :when (not (fs/exists? (path k)))] [(path k) (usage-path root k)]))
-                    :updates updates})
-    kinds))
+;; ---------------------------------------------------------------- the build
 
-(defn- merge-entries [a b]
-  {:entities (merge-with into (:entities a) (:entities b))
-   :claims   (merge-with into (:claims a) (:claims b))})
+(defn- staged-path
+  "Store `kind`'s path in a build tagged `tag`: <kind>.<tag>.edn beside the live store, whose usage path is
+  relative to it; the live store's with no tag."
+  [session-dir kind tag]
+  (str (io/file session-dir "rdf" (str kind (when tag (str "." tag)) ".edn"))))
+
+(defn- kinds-in
+  "The kinds of the stores tagged `tag` (nil: the live ones) in the session's rdf/: those with a snapshot,
+  <kind>[.<tag>].state.edn, which every recorded store has; drafts, additions and the LLM's files have none."
+  [session-dir tag]
+  (let [re (re-pattern (str "^([^.]+)" (when tag (str "\\." tag)) "\\.state\\.edn$"))]
+    (sort (keep #(second (re-find re (str (fs/file-name %))))
+                (when (fs/exists? (io/file session-dir "rdf")) (fs/list-dir (io/file session-dir "rdf")))))))
+
+(defn- clear-staged! [session-dir tag]
+  (doseq [f (fs/glob (io/file session-dir "rdf") (str "*." tag "{.edn,.state.edn,.edn.lock}"))]
+    (fs/delete-if-exists f)))
+
+(def ^:private kind-name
+  "What a store kind may be: rdf/<kind>[.<tag>].edn and .state.edn are parsed by it (kinds-in)."
+  #"[a-z0-9_-]+")
+
+(defn- record-into!
+  "Records `writes` ({kind [entries]}) into the stores `path-of` names, inside a build: no lock and no staging,
+  since the build is staged whole. Refuses, writing none, names `writes` repeats or the stores already have
+  (but `updates`), or, with `review` {:model m}, review's rule instead (`review-problems`).
+  Creates a store not yet there from its kind's usage. Returns the kinds written.
+  Throws, writing none, on a kind that isn't `kind-name`."
+  [session-dir path-of writes {:keys [updates review]}]
+  (when-let [bad (seq (remove #(re-matches kind-name (name %)) (keys writes)))]
+    (throw (ex-info (str "Store kind " (pr-str (first bad)) " isn't [a-z0-9_-]+: "
+                         "a store's files are named <kind>.<tag>.edn, so its kind can't hold a dot or other characters")
+                    {:kinds (vec bad)})))
+  (let [writes   (into (sorted-map) (filter (comp seq val)) writes)
+        by-path  (into {} (for [[k es] writes] [(path-of k) es]))
+        existing (into {} (for [path (keys by-path)] [path (existing-names path)]))]
+    (refuse-names! by-path existing (not review) (set updates))
+    (when review (refuse-review! by-path existing (:model review)))
+    (doseq [[k es] writes :let [path (path-of k)]]
+      (when-not (fs/exists? path)
+        (rs/init! path (usage-path (project-root session-dir) k) recorder))
+      (rs/record! path (vec es) recorder))
+    (vec (keys writes))))
+
+(defn- by-kind
+  "{:entities {kind [...]} :claims {kind [...]}} as {kind [entities…, claims…]}: a kind's claims reference its entities."
+  [{:keys [entities claims]}]
+  (merge-with into (update-vals (or entities {}) vec) claims))
+
+(defn- done-rev
+  "The revision the reader clicked Done on, in `answers` (inputs/page-state's \"decisions\")."
+  [answers] (get-in answers ["status" "rev"]))
+
+(defn- page-draft
+  "`page`'s draft against the stores `path-of` names, from its answers as of the Done at `done-at`
+  and `scs` ({rev sidecar}), else its sidecars in the session up to that Done's revision.
+  Throws when there's no sidecar, or the answers log no such Done."
+  [session-dir path-of page done-at scs {:keys [by model]}]
+  (let [answers (get (inputs/page-state session-dir page done-at) "decisions")
+        scs     (or scs (sidecars session-dir page (done-rev answers)))]
+    (when (empty? scs)
+      (throw (ex-info (str "No " page "@<rev>.claims.edn in " session-dir " up to revision " (done-rev answers)
+                           ": #rdf writes one with each revision") {:page page})))
+    (draft/draft (merge {:session (session-id session-dir) :page page :answers answers
+                         :sidecars scs :by by :model model}
+                        (stores-context path-of scs)))))
+
+(defn- refuse-additions! [what d adds prefix model]
+  (when-let [ps (seq (draft/additions-problems d adds prefix model))]
+    (throw (ex-info (str what " can't be recorded: " (pr-str (vec ps))) {:problems (vec ps)}))))
+
+(defn- confirmation-entry
+  "`by`'s confirmation of the claim or rating `claim-name` in the store at `path`, given in chat at `at` and
+  reported by `model` (see `confirm!`). Throws when there's no such reifier, no model, no person,
+  a confidence other than low, medium or high, or a rating with none (its usage requires one)."
+  [path claim-name {:keys [by model basis confidence at]}]
+  (let [c (or (when (fs/exists? path) (first (filter #(= claim-name (:name %)) (rs/reifiers path))))
+              (throw (ex-info (str "No claim " claim-name " in " path) {:claim claim-name})))]
+    (when-not (draft/named? model)
+      (throw (ex-info "A confirmation in chat names the model that reports it" {:claim claim-name})))
+    (when (and (draft/rating? (second (:triple c))) (nil? confidence))
+      (throw (ex-info (str claim-name " is a rating: its confirmation needs a confidence") {:claim claim-name})))
+    (when (and confidence (not (some #{confidence} draft/confidences)))
+      (throw (ex-info (str "Confidence " (pr-str confidence) " isn't one of " (str/join ", " (map name draft/confidences)))
+                      {:confidence confidence})))
+    (draft/confirmation c {:by by :at at :basis basis :confidence confidence
+                           :evidence [(str "Confirmed in chat, reported by " model)]})))
+
+(defn- read-entries
+  "The entries a `record` input's file holds. Throws when it isn't a vector of entries."
+  [file]
+  (let [entries (edn/read-string (slurp file))]
+    (when-not (vector? entries)
+      (throw (ex-info (str "record takes a vector of entries, [entry …]; " file " holds "
+                           (if (map? entries) "a map (record-llm's shape?)" (pr-str (type entries))))
+                      {:file file})))
+    entries))
+
+(defn- inst [s] (java.util.Date/from (java.time.Instant/parse s)))
+
+(defn- kept-sidecars
+  "{rev sidecar} a record-page input kept with it (:sidecars, names in rdf/inputs/), the sidecars it was recorded with;
+  nil when it kept none."
+  [session-dir input]
+  (not-empty (into {} (for [f (:sidecars input) :let [path (str (io/file session-dir "rdf" "inputs" f))]]
+                        [(parse-long (second (re-find #"@(\d+)\.claims\.edn$" f))) (edn/read-string (slurp path))]))))
+
+(defn- build-input!
+  "Records `input` into the stores `path-of` names. Returns what its command returns: a page's or the LLM's kinds,
+  a confirmation's name, a record's kinds."
+  [session-dir path-of {:keys [cmd page by model done-at kind] :as input}]
+  (let [kept #(inputs/kept-path session-dir input)]
+    (case cmd
+      "record-page" (let [d    (page-draft session-dir path-of page done-at (kept-sidecars session-dir input) {:by by :model model})
+                          adds (when (:file input) (edn/read-string (slurp (kept))))]
+                      (refuse-additions! "The additions" d adds (draft/prefix (session-id session-dir) page) model)
+                      (record-into! session-dir path-of (by-kind {:entities (merge-with into (:entities d) (:entities adds))
+                                                                  :claims   (merge-with into (:claims d) (:claims adds))})
+                                    {:updates (:updates d)}))
+      "record-llm"  (let [adds (edn/read-string (slurp (kept)))]
+                      (refuse-additions! "The claims" {} adds (draft/prefix (session-id session-dir) "llm") model)
+                      (record-into! session-dir path-of (by-kind adds) {}))
+      "confirm"     (let [e (confirmation-entry (path-of kind) (edn/read-string (:claim input))
+                                                {:by by :model model :basis (:basis input) :at (inst (:at input))
+                                                 :confidence (some-> (:confidence input) keyword)})]
+                      (record-into! session-dir path-of {kind [e]} {})
+                      (:name e))
+      "record"      (record-into! session-dir path-of {kind (read-entries (kept))} {:review {:model model}})
+      "withdraw"    nil
+      (throw (ex-info (str "Unknown command " (pr-str cmd) " in " (inputs/log-path session-dir)) {:input input})))))
+
+(defn- describe [{:keys [n cmd page file claim]}]
+  (str cmd " " (or page file claim) " (input " n ")"))
+
+(defn- refuse-other-person!
+  "Throws when a page's record-pages in `log` name more than one person: a build states a page's answers
+  by one person, so another person's answers would restate the first's as theirs. They answer on a new page."
+  [log]
+  (doseq [[page rs] (group-by :page (filter #(= "record-page" (:cmd %)) log))
+          :let [[first-r & more] rs]
+          other (take 1 (remove #(= (:by first-r) (:by %)) more))]
+    (throw (ex-info (str (describe other) ": " page " was recorded by " (:by first-r) ", not " (:by other)
+                         ": a page has one answerer, so " (:by other) " answers on a new page")
+                    {:page page :by (:by first-r) :input other}))))
+
+(defn- steps
+  "The order a build replays `log` in: each page at its first record-page, carrying its latest one
+  (its latest answers and additions); every other input where it is, but one a withdraw names, and withdraws.
+  Throws when a page's record-pages name different people (refuse-other-person!)."
+  [log]
+  (refuse-other-person! log)
+  (let [latest    (into {} (for [i log :when (= "record-page" (:cmd i))] [(:page i) i]))
+        withdrawn (into #{} (for [i log :when (= "withdraw" (:cmd i))] (:input i)))]
+    (second (reduce (fn [[seen out] i]
+                      (cond (or (= "withdraw" (:cmd i)) (withdrawn (:n i))) [seen out]
+                            (not= "record-page" (:cmd i)) [seen (conj out i)]
+                            (seen (:page i))              [seen out]
+                            :else                         [(conj seen (:page i)) (conj out (latest (:page i)))]))
+                    [#{} []] log))))
+
+(defn- build!
+  "Builds the stores of `steps` (inputs, in order) into empty copies tagged `tag`, and check!s each.
+  Returns {input's n → what it returned}. Throws, naming the input, when one can't be recorded or a store
+  doesn't check; the copies stay for the caller to swap in or clear."
+  [session-dir steps tag]
+  (clear-staged! session-dir tag)
+  (let [path-of #(staged-path session-dir % tag)
+        results (reduce (fn [m i]
+                          (assoc m (:n i)
+                                 (try (build-input! session-dir path-of i)
+                                      (catch clojure.lang.ExceptionInfo e
+                                        (throw (ex-info (str (describe i) ": " (ex-message e)
+                                                             (when (#{"confirm" "record"} (:cmd i))
+                                                               (str " (`ai-behaviors-rdf withdraw " session-dir " " (:n i)
+                                                                    "` takes it back)")))
+                                                        (assoc (ex-data e) :input i) e))))))
+                        {} steps)]
+    (doseq [k (kinds-in session-dir tag)] (rs/check! (path-of k)))
+    results))
+
+(defn- swap-in!
+  "Replaces the live stores with the build tagged `tag`: its stores moved in, snapshots first;
+  a live store the build has none of removed (nothing in the log records into it any more)."
+  [session-dir tag]
+  (let [built (kinds-in session-dir tag)]
+    (doseq [k built :let [from (staged-path session-dir k tag) to (store-path session-dir k)]]
+      (move! (state-path from) (state-path to))
+      (move! from to))
+    (doseq [k (kinds-in session-dir nil) :when (not (some #{k} built)) :let [p (store-path session-dir k)]]
+      (doseq [f [p (state-path p) (str p ".lock")]] (fs/delete-if-exists f)))))
+
+(defn- refuse-unlogged!
+  "Throws when the session has stores but no input log: they were written in place, before stores were built,
+  and a build would drop whatever they hold."
+  [session-dir]
+  (when (and (seq (kinds-in session-dir nil)) (not (fs/exists? (inputs/log-path session-dir))))
+    (throw (ex-info (str session-dir " has stores but no " (inputs/log-path session-dir)
+                         ": they predate built stores. Move its rdf/ aside to record in it again")
+                    {:dir session-dir}))))
+
+(defn- with-session-locked [session-dir f]
+  (let [rdf (io/file session-dir "rdf")]
+    (fs/create-dirs rdf)
+    (with-dirs-locked [(str rdf)] f)))
+
+(defn- now [] (str (java.time.Instant/now)))
+
+(defn- write-input!
+  "Every write to a session's stores: logs `input` (`file`, if any, kept with it as :file, and `sidecar-paths`
+  as :sidecars), and rebuilds the stores with it.
+  Under the session's lock: keeps `file`, builds the log with `input` added into copies, swaps them in,
+  then appends `input`. Returns what `input`'s command returned.
+  Throws, changing nothing (log, kept files, stores), when the build refuses any input, naming it;
+  or when the session has stores but no log (`refuse-unlogged!`)."
+  [session-dir input file & [sidecar-paths]]
+  (with-session-locked session-dir
+    (fn []
+      (refuse-unlogged! session-dir)
+      (let [log   (inputs/read-log session-dir)
+            n     (inc (count log))
+            input (cond-> (assoc input :n n :at (now))
+                    file               (assoc :file (inputs/keep-file! session-dir n file))
+                    (seq sidecar-paths) (assoc :sidecars (mapv #(inputs/keep-file! session-dir n %) sidecar-paths)))]
+        (try
+          (let [results (build! session-dir (steps (conj log input)) "build")]
+            (swap-in! session-dir "build")
+            (inputs/append! session-dir input)
+            (get results n))
+          (catch Exception e
+            (doseq [f (cons (:file input) (:sidecars input)) :when f]
+              (fs/delete-if-exists (inputs/kept-path session-dir {:file f})))
+            (throw e))
+          (finally (clear-staged! session-dir "build")))))))
+
+(defn rebuild!
+  "Rebuilds the session's stores from its logs, adding no input: after a usage changed, say.
+  Returns the kinds built. Throws, changing nothing, as `write-input!` does."
+  [session-dir]
+  (with-session-locked session-dir
+    (fn []
+      (refuse-unlogged! session-dir)
+      (try (build! session-dir (steps (inputs/read-log session-dir)) "build")
+           (swap-in! session-dir "build")
+           (vec (kinds-in session-dir nil))
+           (finally (clear-staged! session-dir "build"))))))
+
+;; ---------------------------------------------------------------- commands
+
+(defn write-draft!
+  "Drafts `page`'s answers, as of the reader's last Done, as the next build will, and writes the draft file,
+  with who answers (`by`) and that Done, for record-page. Returns the draft.
+  A page not yet recorded is drafted against the live stores, which are the whole log's build; one recorded
+  before, against a build of what precedes it, where it stays (see `steps`).
+  Throws when the reader hasn't clicked Done (#html: no acting before Done), the page has no sidecar,
+  another person recorded it (refuse-other-person!: record-page would refuse it), or the session has stores but no input log."
+  [session-dir page {:keys [by model]}]
+  (with-session-locked session-dir
+    (fn []
+      (refuse-unlogged! session-dir)
+      (let [done-at (or (inputs/last-done session-dir page)
+                        (throw (ex-info (str page " isn't done: its answers are drafted only after the reader clicks Done")
+                                        {:page page})))
+            log     (inputs/read-log session-dir)
+            _       (refuse-other-person! (conj log {:cmd "record-page" :page page :by by :n (inc (count log))}))
+            first?  (not-any? #(and (= "record-page" (:cmd %)) (= page (:page %))) log)
+            d       (if first?
+                      (page-draft session-dir #(store-path session-dir %) page done-at nil {:by by :model model})
+                      (try (build! session-dir (vec (take-while #(not= page (:page %)) (steps log))) "probe")
+                           (page-draft session-dir #(staged-path session-dir % "probe") page done-at nil {:by by :model model})
+                           (finally (clear-staged! session-dir "probe"))))]
+        (spit-edn (draft-path session-dir page) (assoc d :by by :done-at done-at))
+        d))))
 
 (defn record-page!
-  "Records `page`'s draft, and the LLM's additions to it if its additions file exists. Returns the kinds written.
-  Pre: the draft exists (write-draft!); additions only add (draft/additions-problems), else throws, writing nothing."
+  "Records `page` as its draft file names it (who answered, the model, the Done it drafted), with the LLM's
+  additions if <page>.additions.edn exists: the additions are kept with the input and the file removed,
+  so a page recorded again has the additions written for it then, and none from before.
+  The page's sidecars up to the Done's revision are kept with it too: builds read those, not a revision written since.
+  Returns the kinds the page writes. Throws, changing nothing, when the draft names no model or person,
+  or the build refuses (additions that don't only add: draft/additions-problems; names that would merge; …)."
   [session-dir page]
-  (let [d     (edn/read-string (slurp (draft-path session-dir page)))
-        afile (additions-path session-dir page)
-        adds  (when (fs/exists? afile) (edn/read-string (slurp afile)))]
-    (when-not (:model d)
-      (throw (ex-info (str (draft-path session-dir page) " names no model, so the LLM's additions can't be checked: re-run draft")
+  (let [path  (draft-path session-dir page)
+        d     (when (fs/exists? path) (edn/read-string (slurp path)))
+        afile (additions-path session-dir page)]
+    (when-not (and (:model d) (:by d) (:done-at d))
+      (throw (ex-info (str path (if d " names no model, person or Done" " doesn't exist")
+                           ": run draft, then record-page")
                       {:page page})))
-    (when-let [ps (seq (draft/additions-problems d adds (draft/prefix (session-id session-dir) page) (:model d)))]
-      (throw (ex-info (str "The additions can't be recorded: " (pr-str (vec ps))) {:problems (vec ps)})))
-    (record-kinds! session-dir (merge-entries d adds) (:updates d))))
+    (let [rev   (done-rev (get (inputs/page-state session-dir page (:done-at d)) "decisions"))
+          kinds (write-input! session-dir {:cmd "record-page" :page page :by (:by d) :model (:model d) :done-at (:done-at d)}
+                              (when (fs/exists? afile) afile)
+                              (vals (sort (sidecar-files session-dir page rev))))]
+      (fs/delete-if-exists afile)
+      kinds)))
 
 (defn record-llm!
   "Records the LLM's own claims, such as #proceed's choices, from the EDN file at `path`
   ({:entities {kind [...]} :claims {kind [...]}}). Every claim must be `model`'s, and every name under <s>.llm,
-  so none can take a page's names before its draft is recorded."
+  so none can take a page's names. Returns the kinds written."
   [session-dir path model]
-  (let [adds (edn/read-string (slurp path))]
-    (when-let [ps (seq (draft/additions-problems {} adds (draft/prefix (session-id session-dir) "llm") model))]
-      (throw (ex-info (str "The claims can't be recorded: " (pr-str (vec ps))) {:problems (vec ps)})))
-    (record-kinds! session-dir adds)))
+  (write-input! session-dir {:cmd "record-llm" :model model} path))
+
+(defn withdraw!
+  "Takes back #=curate's input `n` (a confirm or record on a session store): logs a withdraw, so builds skip it,
+  and rebuilds. The log keeps both. Returns the kinds built.
+  Throws, changing nothing, when input `n` isn't a logged confirm or record, it's withdrawn already,
+  or the build without it refuses."
+  [session-dir n]
+  (let [log (inputs/read-log session-dir)
+        i   (some #(when (= n (:n %)) %) log)]
+    (when-not (#{"confirm" "record"} (:cmd i))
+      (throw (ex-info (str "Input " n (if i (str " is " (:cmd i)) " isn't in the log")
+                           ": withdraw takes back a confirm or record (answer a page again instead)")
+                      {:input n})))
+    (when (some #(and (= "withdraw" (:cmd %)) (= n (:input %))) log)
+      (throw (ex-info (str "Input " n " is withdrawn already") {:input n})))
+    (write-input! session-dir {:cmd "withdraw" :input n} nil)
+    (vec (kinds-in session-dir nil))))
 
 ;; ---------------------------------------------------------------- promotion
 
@@ -359,33 +652,27 @@
   "Records `by`'s confirmation of the claim or rating named `claim-name` in the store at `path`, given in chat
   and reported by `model`, which its evidence says (a page's confirmation is the person's own click: see draft).
   `confidence` (:low, :medium, :high) is its :rating/confidence. Returns the confirmation's name.
+  On a session's store it's an input of the session's log, built with the rest (see the ns doc).
   Throws, writing nothing, when there's no such reifier, no model, no person, a confidence other than low, medium
   or high, or a rating with none (its usage requires one)."
   [path claim-name {:keys [by model basis confidence]}]
-  (let [c (or (first (filter #(= claim-name (:name %)) (rs/reifiers path)))
-              (throw (ex-info (str "No claim " claim-name " in " path) {:claim claim-name})))]
-    (when-not (draft/named? model)
-      (throw (ex-info "A confirmation in chat names the model that reports it" {:claim claim-name})))
-    (when (and (draft/rating? (second (:triple c))) (nil? confidence))
-      (throw (ex-info (str claim-name " is a rating: its confirmation needs a confidence") {:claim claim-name})))
-    (when (and confidence (not (some #{confidence} draft/confidences)))
-      (throw (ex-info (str "Confidence " (pr-str confidence) " isn't one of " (str/join ", " (map name draft/confidences)))
-                      {:confidence confidence})))
-    (let [e (draft/confirmation c {:by by :at (java.util.Date.) :basis basis :confidence confidence
-                                   :evidence [(str "Confirmed in chat, reported by " model)]})]
+  (if-let [[dir kind] (session-store path)]
+    (write-input! dir {:cmd "confirm" :kind kind :claim (pr-str claim-name) :by by :model model :basis basis
+                       :confidence (some-> confidence name)}
+                  nil)
+    (let [e (confirmation-entry path claim-name {:by by :model model :basis basis :confidence confidence
+                                                 :at (java.util.Date.)})]
       (write-stores! {path [e]} {})
       (:name e))))
 
 (defn record-entries!
   "Records the entries in the EDN file at `file` into the store at `path`, as the user directs in review
-  (ratings, un-assertions, derived claims as `model`'s), then check!s it.
+  (ratings, un-assertions, derived claims as `model`'s), then check!s it. Returns `path`.
+  On a session's store it's an input of the session's log, built with the rest (see the ns doc).
   Throws, writing nothing, when the file isn't a vector of entries, or on what `review-problems` refuses;
   the store's usage refuses what doesn't fit."
   [path file model]
-  (let [entries (edn/read-string (slurp file))]
-    (when-not (vector? entries)
-      (throw (ex-info (str "record takes a vector of entries, [entry …]; " file " holds "
-                           (if (map? entries) "a map (record-llm's shape?)" (pr-str (type entries))))
-                      {:file file})))
-    (write-stores! {path entries} {:review {:model model}}))
+  (if-let [[dir kind] (session-store path)]
+    (write-input! dir {:cmd "record" :kind kind :model model} file)
+    (write-stores! {path (read-entries file)} {:review {:model model}}))
   path)
