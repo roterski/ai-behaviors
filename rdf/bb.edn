@@ -1,22 +1,14 @@
 {:paths ["src"]
  :deps  {rdf-star/rdf-star-store {:git/url "https://github.com/roterski/rdf-star-store.git"
-                                  :git/sha "3b1ec338bd4c3e0726e6bb07fc6c3fb202ba38f3"}}
+                                  :git/sha "3b1ec338bd4c3e0726e6bb07fc6c3fb202ba38f3"}
+         ;; the default vocabulary: usages/ at this commit (rdf-tag, with deps.edn)
+         simple-made-automated/simple-made-automated {:git/url "https://github.com/roterski/simple-made-automated.git"
+                                                      :git/sha "bdb7c8eed7c50b27c71c2d0a2ddc632c99e6b9d8"}}
  ;; a dependency's pods aren't loaded for it: declare the tool's, at its version
  :pods  {replikativ/datahike {:version "0.8.1906"}}
  :bbin/bin {ai-behaviors-rdf {:main-opts ["-m" "ai-behaviors.rdf.cli"]}}
- :tasks {run-tests {:doc         "Runs the tool's test namespaces; exits 1 on any failure or error"
+ :tasks {test {:doc         "The #rdf tool's tests, against the pinned simple-made-automated's usages; exits 1 on any failure or error"
                     :extra-paths ["test"]
                     :requires    ([clojure.test :as t] [ai-behaviors.rdf.draft-test] [ai-behaviors.rdf.session-test] [ai-behaviors.rdf.rebuild-test])
                     :task        (let [{:keys [fail error]} (t/run-tests 'ai-behaviors.rdf.draft-test 'ai-behaviors.rdf.session-test 'ai-behaviors.rdf.rebuild-test)]
-                                   (System/exit (min 1 (+ fail error))))}
-         test      {:doc  "The #rdf tool's tests, against simple-made-automated's usages: needs SMA_HOME"
-                    :requires ([babashka.fs :as fs])
-                    :task (if (some-> (System/getenv "SMA_HOME") not-empty (fs/path "usages") fs/directory?)
-                            (run 'run-tests)
-                            (do (binding [*out* *err*]
-                                  (println (if-let [h (System/getenv "SMA_HOME")] (str "SMA_HOME=" (pr-str h) " has no usages/:") "SMA_HOME is unset:")
-                                           "set it to a simple-made-automated checkout"
-                                           "(SMA_HOME=<path> bb test), or run bb test:unit to skip the tests against its usages"))
-                                (System/exit 1)))}
-         test:unit {:doc  "The #rdf tool's tests, skipping those against simple-made-automated's usages"
-                    :task (run 'run-tests)}}}
+                                   (System/exit (min 1 (+ fail error))))}}}

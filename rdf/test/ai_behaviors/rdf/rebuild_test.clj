@@ -24,15 +24,13 @@
               [:claim/alternativeTo {:optional true} :rdf/ref]
               [:claim/rejected {:optional true} :boolean]]})
 
-(def ^:private sma-usages (some-> (System/getenv "SMA_HOME") (io/file "usages") str))
+(def ^:private sma-usages (session/pinned-usages))
 
 (defn- with-session
-  "Calls (f root dir) in a temp project, session s; usages: simple-made-automated's with `real?` (skipped,
-  saying so, without SMA_HOME), else `local-usage` as decisions."
+  "Calls (f root dir) in a temp project, session s; usages: the pinned simple-made-automated's with `real?`,
+  else `local-usage` as decisions."
   [real? f]
-  (if (and real? (not sma-usages))
-    (println "skipped: SMA_HOME is unset, so no real usages to test against")
-    (let [root (fs/file (fs/create-temp-dir {:prefix "rdf-rebuild"}))
+  (let [root (fs/file (fs/create-temp-dir {:prefix "rdf-rebuild"}))
           dir  (io/file root "ai" "html-channel" "s")]
       (try
         (if real?
@@ -41,7 +39,7 @@
               (spit (io/file root "usages" "decisions.edn") (pr-str local-usage))))
         (fs/create-dirs dir)
         (f (str root) (str dir))
-        (finally (fs/delete-tree root))))))
+        (finally (fs/delete-tree root)))))
 
 (def ^:private tick (atom 0))
 (defn- at [] (str (.plusMillis (java.time.Instant/parse "2026-12-16T00:00:00Z") (swap! tick inc))))
@@ -438,3 +436,43 @@
             k))
       (is (empty? (inputs/read-log dir)))
       (is (not (fs/exists? (io/file dir "rdf" "decisions.v2.edn")))))))
+
+;; ---------------------------------------------------------------- the pinned vocabulary
+
+(deftest a-project-without-usages-uses-the-pinned-ones
+  (let [root (str (fs/create-temp-dir {:prefix "rdf-pin"}))]
+    (try
+      (let [path (session/usage-path root "decisions")]
+        (is (re-find #"/simple-made-automated/[0-9a-f]{40}/usages/decisions\.edn$" path)
+            "resolved inside the pinned commit, not another decisions.edn on the classpath")
+        (testing "its :include files resolve beside it: a store builds"
+          (let [store (str (io/file root "d.edn"))]
+            (rs/init! store path "t")
+            (is (some? (rs/check! store))))))
+      (finally (fs/delete-tree root)))))
+
+(deftest a-project-s-own-usages-win
+  (with-session false
+    (fn [root _] (is (= (str (io/file root "usages" "decisions.edn")) (session/usage-path root "decisions"))))))
+
+(deftest an-unknown-kind-names-both-places
+  (let [msg (try (session/usage-path "/nonexistent" "nokind") nil (catch Exception e (ex-message e)))]
+    (is (and msg (re-find #"/nonexistent/usages/nokind\.edn" msg)
+             (re-find #"pinned simple-made-automated's .*/usages/nokind\.edn" msg))
+        (pr-str msg))))
+
+(defn- usage-of
+  "The usage file a store of `kind` names, resolved against the store's directory."
+  [dir kind]
+  (let [p (session/store-path dir kind)]
+    (str (fs/canonicalize (io/file (str (fs/parent p)) (:usage (clojure.edn/read-string {:readers {'inst identity}} (slurp p))))))))
+
+(deftest a-rebuild-re-points-each-store-s-usage
+  (with-session true
+    (fn [root dir]
+      (page! dir "p" 1 finding {"f" "fix"})
+      (is (= (str (fs/canonicalize (io/file root "usages" "decisions.edn"))) (usage-of dir "decisions")))
+      (fs/delete-tree (io/file root "usages"))
+      (session/rebuild! dir)
+      (is (= (str (fs/canonicalize (io/file (session/pinned-usages) "decisions.edn"))) (usage-of dir "decisions"))
+          "once the project's own usages are gone, the next build names the pinned one"))))

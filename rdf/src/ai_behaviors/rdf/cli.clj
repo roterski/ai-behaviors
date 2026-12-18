@@ -34,7 +34,7 @@
 
   A session's stores are built from its logs, never edited: every write above to one, confirm and record included,
   is logged in <session-dir>/rdf/inputs.jsonl and rebuilds them all, or changes nothing.
-  Usages: the project's usages/<kind>.edn, else $SMA_HOME/usages/<kind>.edn.")
+  Usages: the project's usages/<kind>.edn, else the pinned simple-made-automated's.")
 
 (defn- load-datahike!
   "rdf-star needs the Datahike pod; a dependency's pods aren't loaded for it, so load it unless bb.edn did."

@@ -573,8 +573,8 @@
 ;; ---------------------------------------------------------------- against simple-made-automated's own usages
 
 (def ^:private sma-usages
-  "$SMA_HOME/usages: the tests below run against the real usages when it is set; without it they are skipped, which only `bb test:unit` allows (`bb test` requires SMA_HOME)."
-  (some-> (System/getenv "SMA_HOME") (io/file "usages") str))
+  "The pinned simple-made-automated's usages/: the tests below copy them into a project's own usages/."
+  (session/pinned-usages))
 
 (defn- a1 [v] {"value" v "rev" 1 "at" "2026-12-12T10:00:00Z"})
 
@@ -587,19 +587,16 @@
                               "open" {:description "Leave open" :pick-if "not now" :bug :open}}}}})
 
 (defn- with-real-usages
-  "Calls (f root dir) in a temp project whose usages/ is simple-made-automated's, its page p's sidecar `sidecar`;
-  without SMA_HOME, says so and calls nothing."
+  "Calls (f root dir) in a temp project whose usages/ is simple-made-automated's, its page p's sidecar `sidecar`."
   [sidecar f]
-  (if-not sma-usages
-    (println "skipped: SMA_HOME is unset, so no real usages to test against")
-    (let [root (fs/file (fs/create-temp-dir {:prefix "rdf-sma"}))
+  (let [root (fs/file (fs/create-temp-dir {:prefix "rdf-sma"}))
           dir  (io/file root "ai" "html-channel" "s")]
       (try
         (fs/copy-tree sma-usages (io/file root "usages"))
         (fs/create-dirs dir)
         (spit (io/file dir "p@1.claims.edn") (pr-str sidecar))
         (f root (str dir))
-        (finally (fs/delete-tree root))))))
+        (finally (fs/delete-tree root)))))
 
 (defn- record-p! [dir answers]
   (draft! dir "p" answers {:by "Ann" :model "M"})
@@ -634,8 +631,7 @@
     (fn [_ dir] (is (= ["decisions"] (record-p! dir {"f" (a1 "fix") "condition" (a1 "focused") "f-confidence" (a1 "high")}))))))
 
 (deftest a-re-rating-in-a-two-store-page-replaces-its-basis
-  (when-not sma-usages (println "skipped: SMA_HOME is unset"))
-  (when sma-usages
+  (do
    (let [root (fs/file (fs/create-temp-dir {:prefix "rdf-r6b"}))
         dir  (str (io/file root "ai" "html-channel" "s"))
         sc   (fn [page] (assoc finding-sidecar :page page :proposals {"r" {:store "decisions" :name :s.llm.rating/x}}))
@@ -742,11 +738,3 @@
                               (session/promote! (session/store-path dir "bugs") project
                                                 {:s.p.bug/f :crash :s.component/x :a/b.c :s.component/y :a.b/c})))))))
 
-;; ---------------------------------------------------------------- the test task
-
-(deftest bb-test-refuses-a-blank-or-wrong-sma-home
-  (doseq [v ["" "/nonexistent-sma"]]
-    (let [{:keys [exit out err]} (p/shell {:out :string :err :string :continue true :extra-env {"SMA_HOME" v}}
-                                          "timeout" "120" "bb" "test")]
-      (is (and (= 1 exit) (re-find #"SMA_HOME" err) (not (re-find #"Ran " out)))
-          (str "SMA_HOME=" (pr-str v) ": refused before running? exit " exit)))))

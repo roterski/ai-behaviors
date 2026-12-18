@@ -1,6 +1,6 @@
 (ns ai-behaviors.rdf.session
   "A session's stores: ai/html-channel/<session>/rdf/<kind>.edn, one per kind of claim, each speaking the usage
-  of that kind: the project's usages/<kind>.edn, else $SMA_HOME/usages/<kind>.edn, a simple-made-automated checkout.
+  of that kind: the project's usages/<kind>.edn, else that of the simple-made-automated commit rdf/bb.edn pins.
 
   The stores are a build, never edited in place: every write (record-page, record-llm, and #=curate's confirm and
   record on a session store) adds one input to the session's input log (see `inputs`), rebuilds every store
@@ -31,16 +31,26 @@
       (throw (ex-info (str "Not a session directory, <root>/ai/html-channel/<session>: " session-dir) {:dir (str session-dir)})))
     (str root)))
 
+(defn pinned-usages
+  "simple-made-automated's usages/ at the commit rdf/bb.edn pins: the classpath entry
+  .../simple-made-automated/<commit>/usages (or .../simple-made-automated/usages under a :local/root),
+  so no same-named file elsewhere on the classpath is taken for it. Nil when the dependency is absent."
+  []
+  (some #(when (re-find #"[/\\]simple-made-automated[/\\](?:[0-9a-f]{40}[/\\])?usages[/\\]?$" %) %)
+        (str/split (or (System/getProperty "babashka.classpath") (System/getProperty "java.class.path") "")
+                   (re-pattern (java.util.regex.Pattern/quote java.io.File/pathSeparator)))))
+
 (defn usage-path
-  "The usage of `kind` for a store of the project at `root`: its own usages/<kind>.edn, else $SMA_HOME's.
-  Throws, naming both places, when neither has one."
+  "The usage of `kind` for a store of the project at `root`: its own usages/<kind>.edn, else the pinned
+  simple-made-automated's. Throws, naming both places, when neither has one."
   [root kind]
-  (let [own  (io/file root "usages" (str kind ".edn"))
-        home (some-> (System/getenv "SMA_HOME") (io/file "usages" (str kind ".edn")))]
-    (cond (fs/exists? own)                 (str own)
-          (and home (fs/exists? home))     (str home)
-          :else (throw (ex-info (str "No usage for " kind ": neither " own " nor $SMA_HOME/usages/" kind ".edn"
-                                     (if home " exists" " (SMA_HOME is unset)"))
+  (let [own    (io/file root "usages" (str kind ".edn"))
+        pinned (some-> (pinned-usages) (io/file (str kind ".edn")))]
+    (cond (fs/exists? own)                  (str own)
+          (and pinned (fs/exists? pinned))  (str pinned)
+          :else (throw (ex-info (str "No usage for " kind ": neither " own " nor the pinned simple-made-automated's "
+                                     (if pinned (str pinned) "usages/ (the dependency is not on the classpath)")
+                                     " exists")
                                 {:kind kind :root root})))))
 
 (defn session-id [session-dir] (fs/file-name (fs/absolutize session-dir)))
