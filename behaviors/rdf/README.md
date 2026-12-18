@@ -22,7 +22,7 @@ Record what the user decides and what you choose as RDF-star claims, in the sess
 
 `./install` installs `ai-behaviors-rdf` with bbin. Its dependencies rdf-star-store and simple-made-automated are private GitHub repos: installing needs git access to both. In `rdf/`, `bb test` runs every test against the pinned usages.
 
-A project's own stores: `ai-behaviors-rdf init` creates `store/rdf/<kind>.edn` under `store/root.compose.edn` (copying the pinned `usages/` into a project without one); `ai-behaviors-rdf unconfirmed` and `ai-behaviors-rdf check` run simple-made-automated's `bb unconfirmed` and `bb check` from the same pin, in any project. simple-made-automated's merge driver and pre-commit hook (`bb setup`) exist only there: elsewhere, two branches that both write a store conflict as text.
+A project's own stores: `ai-behaviors-rdf init` creates `store/rdf/<kind>.edn` under `store/root.compose.edn` (copying the pinned `usages/` into a project without one); `ai-behaviors-rdf unconfirmed` and `ai-behaviors-rdf check` run simple-made-automated's `bb unconfirmed` and `bb check` from the same pin, in any project; `check` also checks stores git doesn't track yet, which `bb check` skips. simple-made-automated's merge driver and pre-commit hook (`bb setup`) exist only there: elsewhere, two branches that both write a store conflict as text.
 
 ## Usage
 

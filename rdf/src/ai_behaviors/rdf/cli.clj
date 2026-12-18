@@ -40,7 +40,7 @@
       simple-made-automated's bb unconfirmed: the LLM's claims no person confirmed, essential LLM ratings first
       (default: the project's store/root.compose.edn).
   check
-      simple-made-automated's bb check on the project: each tracked store against its usage, misplaced ratings,
+      simple-made-automated's bb check on the project, stores not yet staged included: each store against its usage, misplaced ratings,
       :claims tags. Exits 1 on any failure. Needs the project's usages/rating.edn (run init first).
 
   A session's stores are built from its logs, never edited: every write above to one, confirm and record included,

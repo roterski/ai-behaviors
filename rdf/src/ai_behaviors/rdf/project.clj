@@ -125,11 +125,47 @@
   (let [path (or path (root-path top))]
     (uc/unconfirmed (rs/reifiers path) (cc/rating-axes (session/usage-path top "rating")) (uc/asserting path))))
 
+(defn untracked-stores
+  "What git doesn't track yet under the project's store/, as paths from `top`: :roots, each root.compose.edn;
+  :stores, each store log (an .edn that is neither a snapshot nor a composition). Ignored files aren't listed."
+  [top]
+  (let [files (->> (str/split (:out (shell {:dir top :out :string} "git" "ls-files" "-z" "--others" "--exclude-standard" "--" "store"))
+                              #"\u0000")
+                   (remove str/blank?)
+                   (filter #(str/ends-with? % ".edn")))]
+    {:roots  (vec (filter #(= "root.compose.edn" (fs/file-name %)) files))
+     :stores (vec (remove #(or (str/ends-with? % ".compose.edn") (str/ends-with? % ".state.edn")) files))}))
+
+(defn- store-failure
+  "rdf-star check!'s refusal of the store or composition at `path` (from `top`) as a {:check :store ...}, or nil."
+  [top path]
+  (try (rs/check! (str (io/file top path))) nil
+       (catch clojure.lang.ExceptionInfo e {:check :store :path path :message (ex-message e) :data (ex-data e)})))
+
 (defn check
-  "simple-made-automated's bb check on the project whose git top is `top`, run from inside it: every store git
-  tracks against its usage, misplaced ratings, and :claims tags. Prints each failure to stderr; returns their count.
-  Pre: the process runs inside `top` (the checks read the working tree of the current directory, as the CLI's
-  caller's), and the project has usages/rating.edn (init's copy, or its own)."
+  "simple-made-automated's bb check on the project whose git top is `top`, untracked stores included: bb check
+  reads only what git tracks (it serves a pre-commit hook), while #=curate checks right after init and promote,
+  before anything is staged. Its checks run as bb check composes them (convention-check/run), over the tracked
+  roots and lone stores plus each untracked root.compose.edn and store log under store/ (`untracked-stores`):
+  each check!ed (a store with the root above it on disk), the roots' ratings checked for misplacement, and
+  :claims tags resolved against every one's names. Uses convention-check's private parts at the pinned commit.
+  Prints each failure to stderr; returns their count. With nothing untracked, the same failures as bb check.
+  Pre: the process runs inside `top` (the tracked part reads the current directory's working tree),
+  and the project has usages/rating.edn (init's copy, or its own)."
   [top]
   (rating-usage top)
-  (cc/run))
+  (let [{:keys [top roots lone failures]} (#'cc/store-checks)
+        from-top  #(str (io/file top %))
+        untracked (untracked-stores top)
+        failures  (into failures (keep #(store-failure top %)) (concat (:roots untracked) (:stores untracked)))
+        all-roots (concat roots (:roots untracked))
+        axes      (cc/rating-axes (from-top cc/rating-usage))
+        failures  (cond-> (into failures
+                                (mapcat #(#'cc/misplaced-ratings (from-top %) axes))
+                                (remove (set (map :path failures)) all-roots))
+                    (empty? failures)
+                    (into (#'cc/unresolved-claims top (#'cc/clojure-files top)
+                                                  (#'cc/defined-names (map from-top (concat all-roots lone (:stores untracked)))))))]
+    (binding [*out* *err*]
+      (doseq [f failures] (prn f)))
+    (count failures)))

@@ -87,6 +87,12 @@
       (is (str/starts-with? (slurp (project/root-path top)) ";; The root composition") "its comment kept")
       (is (= 1 (count (re-seq #"store/\*\*/\*\.lock" (slurp (io/file top ".gitignore"))))) "the ignore line once"))))
 
+(def ^:private llm-choice
+  {:entities {"decisions" [{:name :s.llm/db} {:name :s.llm/db.postgres}]}
+   :claims   {"decisions" [{:name :s.llm.claim/db.postgres :rdf/subject [:name :s.llm/db] :rdf/predicate :claim/resolves
+                            :rdf/object [:name :s.llm/db.postgres] :claim/by "M" :claim/origin :llm
+                            :claim/at #inst "2026-12-18" :claim/basis ["The user chose Postgres in chat."]}]}})
+
 (deftest check-fails-a-broken-store-and-needs-init
   (with-repo
     (fn [top]
@@ -94,14 +100,27 @@
       (project/init! top ["bugs"])
       (let [p (project/store-path top "bugs") s (slurp p) i (.lastIndexOf s "]}")]
         (spit p (str (subs s 0 i) " {:tx {:at #inst \"2026-12-18T00:00:00.000-00:00\", :by \"x\"}, :entities [{:name :zz, :nope/x 1}]}\n" (subs s i))))
+      (is (pos? (check-in top)) "a broken store fails check before it is staged")
       (git-add! top)
-      (is (pos? (check-in top))))))
+      (is (pos? (check-in top)) "and after"))))
 
-(def ^:private llm-choice
-  {:entities {"decisions" [{:name :s.llm/db} {:name :s.llm/db.postgres}]}
-   :claims   {"decisions" [{:name :s.llm.claim/db.postgres :rdf/subject [:name :s.llm/db] :rdf/predicate :claim/resolves
-                            :rdf/object [:name :s.llm/db.postgres] :claim/by "M" :claim/origin :llm
-                            :claim/at #inst "2026-12-18" :claim/basis ["The user chose Postgres in chat."]}]}})
+(deftest check-resolves-claims-tags-against-unstaged-stores
+  (with-repo
+    (fn [top]
+      (let [dir (str (io/file top "ai" "html-channel" "s"))
+            f   (str (io/file top "llm-1.edn"))
+            renames (str (io/file top "renames.edn"))]
+        (fs/create-dirs dir)
+        (spit f (pr-str llm-choice))
+        (session/record-llm! dir f "M")
+        (project/init! top ["decisions"])
+        (spit renames (pr-str {:s.llm/db :db :s.llm/db.postgres :db.postgres :s.llm.claim/db.postgres :db.chosen}))
+        (session/promote! (session/store-path dir "decisions") (project/store-path top "decisions") (edn/read-string (slurp renames)))
+        (fs/create-dirs (io/file top "test"))
+        (spit (io/file top "test" "db_test.clj") "(ns db-test)\n(deftest ^{:claims #{:db.chosen}} uses-postgres)\n")
+        (is (zero? (check-in top)) "a tag naming a promoted claim resolves with nothing staged")
+        (spit (io/file top "test" "db_test.clj") "(ns db-test)\n(deftest ^{:claims #{:db.nope}} uses-postgres)\n")
+        (is (pos? (check-in top)) "a tag naming nothing fails")))))
 
 (deftest a-choice-settled-in-chat-is-the-user-s-in-their-words
   (with-repo
