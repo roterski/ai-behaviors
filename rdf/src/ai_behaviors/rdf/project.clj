@@ -1,0 +1,121 @@
+(ns ai-behaviors.rdf.project
+  "A project's own stores, outside sessions, laid out as simple-made-automated's: store/rdf/<kind>.edn under
+  store/root.compose.edn, speaking the project's usages/. init creates them; unconfirmed and check run
+  simple-made-automated's own checks (checks/, pinned with its usages) on them.
+  Load the Datahike pod before requiring this ns: the checks need it at load."
+  (:require [ai-behaviors.rdf.session :as session]
+            [babashka.fs :as fs]
+            [babashka.process :refer [shell]]
+            [clojure.edn :as edn]
+            [clojure.java.io :as io]
+            [clojure.string :as str]
+            [convention-check :as cc]
+            [rdf-star :as rs]
+            [unconfirmed :as uc]))
+
+(def kinds "The kinds #rdf records, each a store init creates when none is named." ["decisions" "assumptions" "requirements" "bugs"])
+
+(defn git-top
+  "The top of the git working tree `dir` is in. Throws when it is in none."
+  [dir]
+  (let [{:keys [exit out]} (shell {:dir (str dir) :out :string :err :string :continue true} "git" "rev-parse" "--show-toplevel")]
+    (if (zero? exit)
+      (str/trim out)
+      (throw (ex-info (str dir " isn't in a git working tree") {:dir (str dir)})))))
+
+(defn store-path [top kind] (str (io/file top "store" "rdf" (str kind ".edn"))))
+(defn root-path [top] (str (io/file top "store" "root.compose.edn")))
+
+(def ^:private root-header
+  ";; The root composition of this project's stores: they replay together as one log into one database,
+;; so a store may reference what another defines. Written by ai-behaviors-rdf init.
+")
+
+(defn- compose-text
+  "store/root.compose.edn's text listing `paths` (from store/): the existing file's leading comment lines kept."
+  [old-text paths]
+  (let [comments (some->> old-text str/split-lines (take-while #(str/starts-with? % ";")) seq (str/join "\n"))]
+    (str (if comments (str comments "\n") root-header)
+         "{:compose [" (str/join "\n           " (map pr-str paths)) "]}\n")))
+
+(defn- refusals
+  "Why init of `kinds` at `top` can't go ahead: an existing store, an invalid kind name, or a kind with no usage
+  (the project's usages/, when it has that folder; else the pinned one, which init copies)."
+  [top kinds own-usages?]
+  (concat
+   (for [k kinds :when (not (re-matches #"[a-z0-9_-]+" k))] (str "kind " (pr-str k) " isn't [a-z0-9_-]+"))
+   (for [k kinds :when (fs/exists? (store-path top k))] (str (store-path top k) " exists"))
+   (for [k kinds
+         :let [u (if own-usages? (io/file top "usages" (str k ".edn")) (some-> (session/pinned-usages) (io/file (str k ".edn"))))]
+         :when (not (and u (fs/exists? u)))]
+     (str "no usage for " k (if own-usages? (str " in " (io/file top "usages")) " in the pinned simple-made-automated")))))
+
+(def ^:private lock-ignore "The stores' write locks, which git shouldn't track, as simple-made-automated ignores them." "store/**/*.lock")
+
+(defn init!
+  "Creates the stores of `kinds` (default `kinds`) in the project whose git top is `top`: store/rdf/<kind>.edn,
+  listed in store/root.compose.edn (created, or added to); .gitignore gains store/**/*.lock, the stores' write locks. Each speaks usages/<kind>.edn inside the project:
+  a project with no usages/ gets a copy of the pinned simple-made-automated's whole folder first, so a
+  committed store never names a path outside its repository.
+  Pre (else throws, naming each, writing nothing): every kind is a valid name, has no store yet, and has a usage.
+  All or nothing: a failure after the first write removes what this call wrote. Returns the paths it created."
+  ([top] (init! top kinds))
+  ([top kinds]
+   (let [own-usages? (fs/directory? (io/file top "usages"))]
+     (when-let [why (seq (refusals top kinds own-usages?))]
+       (throw (ex-info (str "init refused, nothing written: " (str/join "; " why)) {:refusals (vec why)})))
+     (let [created (atom [])
+           root    (root-path top)
+           old     (when (fs/exists? root) (slurp root))
+           ignore  (io/file top ".gitignore")
+           old-ignore (when (fs/exists? ignore) (slurp ignore))]
+       (try
+         (when-not own-usages?
+           (fs/copy-tree (session/pinned-usages) (io/file top "usages"))
+           (swap! created conj (str (io/file top "usages"))))
+         (doseq [d [(io/file top "store") (io/file top "store" "rdf")] :when (not (fs/exists? d))]
+           (fs/create-dirs d)
+           (swap! created conj (str d)))
+         (doseq [k kinds :let [p (store-path top k)]]
+           (swap! created conj (str p ".lock"))
+           (rs/init! p (str (io/file top "usages" (str k ".edn"))) session/recorder)
+           (swap! created conj p (str (fs/path (fs/parent p) (str k ".state.edn")))))
+         (let [listed (vec (:compose (some-> old edn/read-string)))
+               paths  (into listed (remove (set listed)) (for [k kinds] (str "rdf/" k ".edn")))]
+           (spit root (compose-text old paths))
+           (when-not old (swap! created conj root))
+           (rs/check! root))
+         (when-not (some #{lock-ignore} (some-> old-ignore str/split-lines))
+           (spit ignore (str old-ignore (when (and old-ignore (not (str/ends-with? old-ignore "\n"))) "\n") lock-ignore "\n")))
+         @created
+         (catch Exception e
+           (doseq [p (distinct (reverse @created)) :when (fs/exists? p)]
+             (if (fs/directory? p) (fs/delete-tree p) (fs/delete p)))
+           (when old (spit root old))
+           (if old-ignore (spit ignore old-ignore) (fs/delete-if-exists ignore))
+           (throw e)))))))
+
+(defn- rating-usage
+  "The project's usages/rating.edn, which simple-made-automated's checks read from the top: init puts it there."
+  [top]
+  (let [f (io/file top cc/rating-usage)]
+    (when-not (fs/exists? f)
+      (throw (ex-info (str "No " f ": run ai-behaviors-rdf init in " top " first") {:top top})))
+    (str f)))
+
+(defn unconfirmed
+  "simple-made-automated's bb unconfirmed, from any project: what an LLM stated that no person confirmed, in the
+  store or composition at `path` (default: the project's store/root.compose.edn), essential LLM ratings first.
+  Rating axes come from the project's usages/rating.edn, else the pinned one, so a session store reads before init."
+  [top path]
+  (let [path (or path (root-path top))]
+    (uc/unconfirmed (rs/reifiers path) (cc/rating-axes (session/usage-path top "rating")) (uc/asserting path))))
+
+(defn check
+  "simple-made-automated's bb check on the project whose git top is `top`, run from inside it: every store git
+  tracks against its usage, misplaced ratings, and :claims tags. Prints each failure to stderr; returns their count.
+  Pre: the process runs inside `top` (the checks read the working tree of the current directory, as the CLI's
+  caller's), and the project has usages/rating.edn (init's copy, or its own)."
+  [top]
+  (rating-usage top)
+  (cc/run))

@@ -32,6 +32,17 @@
       Records the entries ([entry …]) the user directs in review, then check!s the store: changes to recorded
       entries, and new claims and ratings as NAME's own (origin :llm), for the user to confirm.
 
+  init [<kind> …]
+      In a project (run inside its git tree): creates store/rdf/<kind>.edn for each kind (default: decisions,
+      assumptions, requirements, bugs) under store/root.compose.edn. A project with no usages/ first gets a copy
+      of the pinned simple-made-automated's. Refuses, writing nothing, when a store exists or a kind has no usage.
+  unconfirmed [<store-or-composition>]
+      simple-made-automated's bb unconfirmed: the LLM's claims no person confirmed, essential LLM ratings first
+      (default: the project's store/root.compose.edn).
+  check
+      simple-made-automated's bb check on the project: each tracked store against its usage, misplaced ratings,
+      :claims tags. Exits 1 on any failure. Needs the project's usages/rating.edn (run init first).
+
   A session's stores are built from its logs, never edited: every write above to one, confirm and record included,
   is logged in <session-dir>/rdf/inputs.jsonl and rebuilds them all, or changes nothing.
   Usages: the project's usages/<kind>.edn, else the pinned simple-made-automated's.")
@@ -52,7 +63,9 @@
 
 (defn- run [[cmd & args]]
   (let [[pos {:keys [by model basis confidence]}] (opts args)
-        s #(ns-resolve 'ai-behaviors.rdf.session %)]
+        s #(ns-resolve 'ai-behaviors.rdf.session %)
+        p #(ns-resolve 'ai-behaviors.rdf.project %)
+        top #((p 'git-top) ".")]
     (case cmd
       "draft"       (let [[dir page] pos
                           by (or by (git-user) (throw (ex-info "--by is needed: git has no user.name" {})))]
@@ -76,12 +89,15 @@
       "record"      (let [[store file] pos]
                       (when-not (and store file model) (throw (ex-info usage {})))
                       (pprint ((s 'record-entries!) store file model)))
+      "init"        (doseq [path ((p 'init!) (top) (if (seq pos) pos @(p 'kinds)))] (println path))
+      "unconfirmed" (pprint ((p 'unconfirmed) (top) (first pos)))
+      "check"       (when (pos? ((p 'check) (top))) (System/exit 1))
       (throw (ex-info usage {})))))
 
 (defn -main [& args]
   (when (empty? args) (println usage) (System/exit 0))
   (load-datahike!)
-  (require 'ai-behaviors.rdf.session)
+  (require 'ai-behaviors.rdf.session 'ai-behaviors.rdf.project)
   (try (run args)
        (catch clojure.lang.ExceptionInfo e
          (binding [*out* *err*] (println (ex-message e)))
