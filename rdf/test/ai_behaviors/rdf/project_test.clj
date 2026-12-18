@@ -100,9 +100,23 @@
       (project/init! top ["bugs"])
       (let [p (project/store-path top "bugs") s (slurp p) i (.lastIndexOf s "]}")]
         (spit p (str (subs s 0 i) " {:tx {:at #inst \"2026-12-18T00:00:00.000-00:00\", :by \"x\"}, :entities [{:name :zz, :nope/x 1}]}\n" (subs s i))))
-      (is (pos? (check-in top)) "a broken store fails check before it is staged")
+      (let [{:keys [exit err]} (shell {:dir top :out :string :err :string :continue true}
+                                      "bb" "--config" (str (fs/absolutize "bb.edn")) "-m" "ai-behaviors.rdf.cli" "check")]
+        (is (= 1 exit) "a broken store fails check before it is staged")
+        (is (= 1 (count (str/split-lines (str/trim err)))) "reported once")
+        (is (str/includes? err "store/root.compose.edn") "under its root"))
       (git-add! top)
       (is (pos? (check-in top)) "and after"))))
+
+(deftest a-lone-unstaged-store-is-checked-alone
+  (with-repo
+    (fn [top]
+      (project/init! top ["bugs"])
+      (fs/delete (project/root-path top))
+      (is (= {:roots [] :lone ["store/rdf/bugs.edn"]} (project/untracked-stores top)) "no root above: lone")
+      (let [p (project/store-path top "bugs") s (slurp p) i (.lastIndexOf s "]}")]
+        (spit p (str (subs s 0 i) " {:tx {:at #inst \"2026-12-18T00:00:00.000-00:00\", :by \"x\"}, :entities [{:name :zz, :nope/x 1}]}\n" (subs s i))))
+      (is (pos? (check-in top))))))
 
 (deftest check-resolves-claims-tags-against-unstaged-stores
   (with-repo

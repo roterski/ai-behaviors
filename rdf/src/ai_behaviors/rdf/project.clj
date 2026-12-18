@@ -126,15 +126,21 @@
     (uc/unconfirmed (rs/reifiers path) (cc/rating-axes (session/usage-path top "rating")) (uc/asserting path))))
 
 (defn untracked-stores
-  "What git doesn't track yet under the project's store/, as paths from `top`: :roots, each root.compose.edn;
-  :stores, each store log (an .edn that is neither a snapshot nor a composition). Ignored files aren't listed."
+  "What git doesn't track yet under the project's store/, as paths from `top`, split as bb check splits what it
+  tracks: :roots, each root.compose.edn; :lone, each store log (an .edn that is neither a snapshot nor a
+  composition) with no root.compose.edn on disk in its directory or above, tracked or not. A store under a root
+  is checked with that root, so a broken one is reported once, under its root. Ignored files aren't listed."
   [top]
   (let [files (->> (str/split (:out (shell {:dir top :out :string} "git" "ls-files" "-z" "--others" "--exclude-standard" "--" "store"))
                               #"\u0000")
                    (remove str/blank?)
                    (filter #(str/ends-with? % ".edn")))]
     {:roots  (vec (filter #(= "root.compose.edn" (fs/file-name %)) files))
-     :stores (vec (remove #(or (str/ends-with? % ".compose.edn") (str/ends-with? % ".state.edn")) files))}))
+     :lone   (vec (for [f files
+                        :when (not (or (str/ends-with? f ".compose.edn") (str/ends-with? f ".state.edn")))
+                        :when (not-any? #(fs/exists? (io/file top % "root.compose.edn"))
+                                        (take-while some? (iterate #(some-> % fs/parent str) (some-> f fs/parent str))))]
+                    f))}))
 
 (defn- store-failure
   "rdf-star check!'s refusal of the store or composition at `path` (from `top`) as a {:check :store ...}, or nil."
@@ -146,8 +152,7 @@
   "simple-made-automated's bb check on the project whose git top is `top`, untracked stores included: bb check
   reads only what git tracks (it serves a pre-commit hook), while #=curate checks right after init and promote,
   before anything is staged. Its checks run as bb check composes them (convention-check/run), over the tracked
-  roots and lone stores plus each untracked root.compose.edn and store log under store/ (`untracked-stores`):
-  each check!ed (a store with the root above it on disk), the roots' ratings checked for misplacement, and
+  roots and lone stores plus the untracked ones under store/ (`untracked-stores`): each check!ed, the roots' ratings checked for misplacement, and
   :claims tags resolved against every one's names. Uses convention-check's private parts at the pinned commit.
   Prints each failure to stderr; returns their count. With nothing untracked, the same failures as bb check.
   Pre: the process runs inside `top` (the tracked part reads the current directory's working tree),
@@ -157,7 +162,7 @@
   (let [{:keys [top roots lone failures]} (#'cc/store-checks)
         from-top  #(str (io/file top %))
         untracked (untracked-stores top)
-        failures  (into failures (keep #(store-failure top %)) (concat (:roots untracked) (:stores untracked)))
+        failures  (into failures (keep #(store-failure top %)) (concat (:roots untracked) (:lone untracked)))
         all-roots (concat roots (:roots untracked))
         axes      (cc/rating-axes (from-top cc/rating-usage))
         failures  (cond-> (into failures
@@ -165,7 +170,7 @@
                                 (remove (set (map :path failures)) all-roots))
                     (empty? failures)
                     (into (#'cc/unresolved-claims top (#'cc/clojure-files top)
-                                                  (#'cc/defined-names (map from-top (concat all-roots lone (:stores untracked)))))))]
+                                                  (#'cc/defined-names (map from-top (concat all-roots lone (:lone untracked)))))))]
     (binding [*out* *err*]
       (doseq [f failures] (prn f)))
     (count failures)))
