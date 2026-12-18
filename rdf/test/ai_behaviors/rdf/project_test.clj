@@ -121,3 +121,26 @@
           (is (= ["let's go with postgres"] (:claim/basis c)) "their words, verbatim, as the basis")
           (is (= ["Confirmed in chat, reported by M"] (:claim/evidence c))))
         (is (empty? (project/unconfirmed top store)) "settled")))))
+
+(deftest init-adds-to-a-root-keeping-its-comments
+  (with-repo
+    (fn [top]
+      (project/init! top ["decisions"])
+      (let [text ";; Our stores.\n{:compose [\"rdf/decisions.edn\"   ; decisions since 2025, see ADR-7\n           ]}\n;; bugs live elsewhere\n"]
+        (spit (project/root-path top) text)
+        (project/init! top ["bugs"])
+        (let [after (slurp (project/root-path top))]
+          (is (= ["rdf/decisions.edn" "rdf/bugs.edn"] (:compose (edn/read-string after))))
+          (doseq [c ["; decisions since 2025, see ADR-7" ";; bugs live elsewhere" ";; Our stores."]]
+            (is (str/includes? after c) c))
+          (is (= (str/replace after #"\s+" "") (str/replace (str/replace text "]}" "\"rdf/bugs.edn\"]}") #"\s+" ""))
+              "only the new path is added"))))))
+
+(deftest init-refuses-a-root-it-can-t-add-to
+  (with-repo
+    (fn [top]
+      (project/init! top ["decisions"])
+      (spit (project/root-path top) "{:other 1}\n")
+      (let [before (files top)]
+        (is (thrown-with-msg? Exception #"by hand|Not a composition" (project/init! top ["bugs"])))
+        (is (= before (files top)) "bugs' store taken back, the root unchanged")))))

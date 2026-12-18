@@ -10,6 +10,7 @@
             [clojure.java.io :as io]
             [clojure.string :as str]
             [convention-check :as cc]
+            [edamame.core :as edamame]
             [rdf-star :as rs]
             [unconfirmed :as uc]))
 
@@ -32,11 +33,24 @@
 ")
 
 (defn- compose-text
-  "store/root.compose.edn's text listing `paths` (from store/): the existing file's leading comment lines kept."
+  "store/root.compose.edn's text listing `paths` (from store/). An existing file `old-text` keeps every character:
+  the paths it lacks go in before :compose's closing bracket, one per line.
+  Post (else throws): the text reads back as {:compose paths} with the old file's other keys."
   [old-text paths]
-  (let [comments (some->> old-text str/split-lines (take-while #(str/starts-with? % ";")) seq (str/join "\n"))]
-    (str (if comments (str comments "\n") root-header)
-         "{:compose [" (str/join "\n           " (map pr-str paths)) "]}\n")))
+  (if-not old-text
+    (str root-header "{:compose [" (str/join "\n           " (map pr-str paths)) "]}\n")
+    (let [old-root (edn/read-string old-text)
+          added    (remove (set (:compose old-root)) paths)
+          {:keys [end-row end-col]} (meta (:compose (edamame/parse-string old-text {:all true})))
+          _        (when-not end-row
+                     (throw (ex-info "store/root.compose.edn has no :compose vector to add to: add the paths by hand"
+                                     {:paths (vec added)})))
+          bracket  (+ (reduce + (map #(inc (count %)) (take (dec end-row) (str/split old-text #"\n" -1)))) (- end-col 2))
+          text     (str (subs old-text 0 bracket) (apply str (map #(str "\n           " (pr-str %)) added)) (subs old-text bracket))]
+      (when-not (= (assoc old-root :compose (vec paths)) (edn/read-string text))
+        (throw (ex-info (str "store/root.compose.edn: adding " (str/join ", " added) " wouldn't read back as intended: "
+                             "add them by hand") {:paths (vec added)})))
+      text)))
 
 (defn- refusals
   "Why init of `kinds` at `top` can't go ahead: an existing store, an invalid kind name, or a kind with no usage
@@ -54,7 +68,7 @@
 
 (defn init!
   "Creates the stores of `kinds` (default `kinds`) in the project whose git top is `top`: store/rdf/<kind>.edn,
-  listed in store/root.compose.edn (created, or added to); .gitignore gains store/**/*.lock, the stores' write locks. Each speaks usages/<kind>.edn inside the project:
+  listed in store/root.compose.edn (created, or added to in place, its other text kept); .gitignore gains store/**/*.lock, the stores' write locks. Each speaks usages/<kind>.edn inside the project:
   a project with no usages/ gets a copy of the pinned simple-made-automated's whole folder first, so a
   committed store never names a path outside its repository.
   Pre (else throws, naming each, writing nothing): every kind is a valid name, has no store yet, and has a usage.
