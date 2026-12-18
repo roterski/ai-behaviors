@@ -1,9 +1,5 @@
-{:paths ["src"]
- :deps  {rdf-star/rdf-star-store {:git/url "https://github.com/roterski/rdf-star-store.git"
-                                  :git/sha "3b1ec338bd4c3e0726e6bb07fc6c3fb202ba38f3"}
-         ;; the default vocabulary: usages/ at this commit (rdf-tag, with deps.edn)
-         simple-made-automated/simple-made-automated {:git/url "https://github.com/roterski/simple-made-automated.git"
-                                                      :git/sha "bdb7c8eed7c50b27c71c2d0a2ddc632c99e6b9d8"}}
+{;; paths and pins live in deps.edn only, which is what the bbin-installed tool resolves
+ :deps  {ai-behaviors/rdf {:local/root "."}}
  ;; a dependency's pods aren't loaded for it: declare the tool's, at its version
  :pods  {replikativ/datahike {:version "0.8.1906"}}
  :bbin/bin {ai-behaviors-rdf {:main-opts ["-m" "ai-behaviors.rdf.cli"]}}

@@ -1,6 +1,6 @@
 (ns ai-behaviors.rdf.session
   "A session's stores: ai/html-channel/<session>/rdf/<kind>.edn, one per kind of claim, each speaking the usage
-  of that kind: the project's usages/<kind>.edn, else that of the simple-made-automated commit rdf/bb.edn pins.
+  of that kind: the project's usages/<kind>.edn, else that of the simple-made-automated commit rdf/deps.edn pins.
 
   The stores are a build, never edited in place: every write (record-page, record-llm, and #=curate's confirm and
   record on a session store) adds one input to the session's input log (see `inputs`), rebuilds every store
@@ -32,7 +32,7 @@
     (str root)))
 
 (defn pinned-usages
-  "simple-made-automated's usages/ at the commit rdf/bb.edn pins: the classpath entry
+  "simple-made-automated's usages/ at the commit rdf/deps.edn pins: the classpath entry
   .../simple-made-automated/<commit>/usages (or .../simple-made-automated/usages under a :local/root),
   so no same-named file elsewhere on the classpath is taken for it. Nil when the dependency is absent."
   []
