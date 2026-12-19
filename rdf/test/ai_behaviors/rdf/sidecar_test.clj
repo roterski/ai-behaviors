@@ -241,3 +241,34 @@
       (let [d (session/write-draft! dir "n" {:by "Ann" :model "M"})]
         (is (some #{"store"} (:deferred d)))
         (is (re-find #"after the launch" (pr-str d)) "the note reaches the LLM, as live #rdf hands it over")))))
+
+;; R15 findings (#=test): each fails until its defect is fixed.
+
+(def ^:private placeholder-html
+  "html-channel's kit example: a select whose first option, value \"\", is its unanswered state."
+  (str "<div data-question=\"t\"><h3>TTL</h3><label>TTL for entries <select data-decision=\"t\">"
+       "<option value=\"\">choose…</option><option value=\"5\">5 min</option><option value=\"15\">15 min</option>"
+       "</select></label></div>"))
+
+(deftest placeholder-option-a-blank-value-is-no-option
+  (testing "the kit's placeholder isn't one of the question's options"
+    (is (= {"5" {:description "5 min"} "15" {:description "15 min"}}
+           (get-in (sidecar/questions placeholder-html) ["t" :options]))))
+  (testing "nor is a radio with value \"\""
+    (is (= {"x" {:description "X"}}
+           (get-in (sidecar/questions (str "<section data-question=\"a\"><h2>A</h2>"
+                                           "<label><input type=\"radio\" data-decision=\"a\" value=\"\"> None</label>"
+                                           "<label><input type=\"radio\" data-decision=\"a\" value=\"x\"> X</label></section>"))
+                   ["a" :options]))))
+  (testing "so no \"choose…\" option is recorded as offered"
+    (with-session
+      (fn [_ dir]
+        (spit (io/file dir "k@1.html") placeholder-html)
+        (spit (io/file dir "decisions.jsonl")
+              (str (json/generate-string {"page" "k" "rev" 1 "id" "t" "value" "15" "at" "2026-12-12T10:00:00Z"}) "\n"
+                   (json/generate-string {"page" "k" "rev" 1 "id" "status" "value" "done" "at" "2026-12-12T10:01:00Z"}) "\n"))
+        (sidecar/write! dir "k@1" "decisions" #{})
+        (let [d (session/write-draft! dir "k" {:by "Ann" :model "M"})]
+          (is (some #(= :s.k.claim/t.15 (:name %)) (get-in d [:claims "decisions"])))
+          (is (not-any? #(= "choose…" (:description %)) (get-in d [:entities "decisions"])))
+          (is (not-any? #(= :s.k.claim/t. (:name %)) (get-in d [:claims "decisions"]))))))))
