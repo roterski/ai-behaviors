@@ -14,6 +14,9 @@
       <session-dir>/rdf/<page>.draft.edn, from its <page>@<rev>.claims.edn sidecars. --by defaults to git's user.name.
       Prints what the draft leaves out: deferred, moot, ruled-out, answers for the LLM to add, unlisted answers,
       proposals' answers and bugs' closings already recorded, and others' claims a closed bug still has.
+  sidecar <session-dir> <page>@<rev> --kind KIND [--leave-out VALUE,…]
+      Writes <page>@<rev>.claims.edn from the saved revision <page>@<rev>.html, copying its questions and options
+      (#=backfill: pages answered before #rdf was on). Refuses an existing sidecar, or a page with no data-question.
   record-page <session-dir> <page>
       Records the page as drafted, plus <session-dir>/rdf/<page>.additions.edn if it exists (kept with the input,
       then removed: a page recorded again takes the additions written for it then). Rebuilds the stores.
@@ -25,9 +28,10 @@
       Rebuilds the session's stores from its logs, adding nothing: after a usage changed, say.
   promote <session-store> <project-store> <renames.edn>
       Copies the names renames.edn maps ({session-name plain-name}) into the project store, under plain names.
-  confirm <store> <claim-name> --by NAME --model MODEL [--confidence low|medium|high] [--basis TEXT]
+  confirm <store> <claim-name> --by NAME --model MODEL [--confidence low|medium|high] [--basis TEXT] [--at INSTANT]
       Records NAME's confirmation, given in chat and reported by MODEL, of the claim or rating: a person's reifier
-      on the same triple (R-confirm). A rating's confirmation needs --confidence.
+      on the same triple (R-confirm). A rating's confirmation needs --confidence. --at (ISO, not in the future) is
+      when NAME said it, for a confirmation backfilled from a transcript; else now.
   record <store> <entries.edn> --model NAME
       Records the entries ([entry …]) the user directs in review, then check!s the store: changes to recorded
       entries, and new claims and ratings as NAME's own (origin :llm), for the user to confirm.
@@ -62,7 +66,7 @@
     (when (zero? exit) (not-empty (str/trim out)))))
 
 (defn- run [[cmd & args]]
-  (let [[pos {:keys [by model basis confidence]}] (opts args)
+  (let [[pos {:keys [by model basis confidence at kind leave-out]}] (opts args)
         s #(ns-resolve 'ai-behaviors.rdf.session %)
         p #(ns-resolve 'ai-behaviors.rdf.project %)
         top #((p 'git-top) ".")]
@@ -72,6 +76,10 @@
                       (when-not (and dir page model) (throw (ex-info usage {})))
                       (pprint (select-keys ((s 'write-draft!) dir page {:by by :model model})
                                            [:deferred :moot :ruled-out :for-llm :unlisted :already :still-affecting])))
+      "sidecar"     (let [[dir page-rev] pos]
+                      (when-not (and dir page-rev kind) (throw (ex-info usage {})))
+                      (println ((ns-resolve 'ai-behaviors.rdf.sidecar 'write!) dir page-rev kind
+                                (set (remove str/blank? (str/split (or leave-out "") #","))))))
       "record-page" (let [[dir page] pos] (pprint ((s 'record-page!) dir page)))
       "record-llm"  (let [[dir file] pos]
                       (when-not (and dir file model) (throw (ex-info usage {})))
@@ -85,7 +93,7 @@
                       (when-not (and store claim by model) (throw (ex-info usage {})))
                       (pprint ((s 'confirm!) store (edn/read-string claim)
                                {:by by :model model :basis (or basis "Confirmed in review.")
-                                :confidence (some-> confidence keyword)})))
+                                :confidence (some-> confidence keyword) :said-at at})))
       "record"      (let [[store file] pos]
                       (when-not (and store file model) (throw (ex-info usage {})))
                       (pprint ((s 'record-entries!) store file model)))
@@ -97,7 +105,7 @@
 (defn -main [& args]
   (when (empty? args) (println usage) (System/exit 0))
   (load-datahike!)
-  (require 'ai-behaviors.rdf.session 'ai-behaviors.rdf.project)
+  (require 'ai-behaviors.rdf.session 'ai-behaviors.rdf.project 'ai-behaviors.rdf.sidecar)
   (try (run args)
        (catch clojure.lang.ExceptionInfo e
          (binding [*out* *err*] (println (ex-message e)))

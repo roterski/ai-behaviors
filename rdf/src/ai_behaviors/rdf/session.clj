@@ -354,7 +354,8 @@
                       (refuse-additions! "The claims" {} adds (draft/prefix (session-id session-dir) "llm") model)
                       (record-into! session-dir path-of (by-kind adds) {}))
       "confirm"     (let [e (confirmation-entry (path-of kind) (edn/read-string (:claim input))
-                                                {:by by :model model :basis (:basis input) :at (inst (:at input))
+                                                {:by by :model model :basis (:basis input)
+                                                 :at (inst (or (:said-at input) (:at input)))
                                                  :confidence (some-> (:confidence input) keyword)})]
                       (record-into! session-dir path-of {kind [e]} {})
                       (:name e))
@@ -661,17 +662,25 @@
 (defn confirm!
   "Records `by`'s confirmation of the claim or rating named `claim-name` in the store at `path`, given in chat
   and reported by `model`, which its evidence says (a page's confirmation is the person's own click: see draft).
-  `confidence` (:low, :medium, :high) is its :rating/confidence. Returns the confirmation's name.
+  `confidence` (:low, :medium, :high) is its :rating/confidence. `said-at`, an ISO instant, is when the person
+  said it (a backfilled chat message's time), its :claim/at; else now. Returns the confirmation's name.
   On a session's store it's an input of the session's log, built with the rest (see the ns doc).
   Throws, writing nothing, when there's no such reifier, no model, no person, a confidence other than low, medium
-  or high, or a rating with none (its usage requires one)."
-  [path claim-name {:keys [by model basis confidence]}]
+  or high, a rating with none (its usage requires one), or a `said-at` that isn't an ISO instant or is in the future."
+  [path claim-name {:keys [by model basis confidence said-at]}]
+  (when said-at
+    (let [t (try (java.time.Instant/parse said-at)
+                 (catch Exception _ (throw (ex-info (str "--at " said-at ": not an ISO instant, e.g. 2026-12-12T14:35:00Z")
+                                                    {:at said-at}))))]
+      (when (.isAfter t (java.time.Instant/now))
+        (throw (ex-info (str "--at " said-at ": in the future") {:at said-at})))))
   (if-let [[dir kind] (session-store path)]
-    (write-input! dir {:cmd "confirm" :kind kind :claim (pr-str claim-name) :by by :model model :basis basis
-                       :confidence (some-> confidence name)}
+    (write-input! dir (cond-> {:cmd "confirm" :kind kind :claim (pr-str claim-name) :by by :model model :basis basis
+                               :confidence (some-> confidence name)}
+                        said-at (assoc :said-at said-at))
                   nil)
     (let [e (confirmation-entry path claim-name {:by by :model model :basis basis :confidence confidence
-                                                 :at (java.util.Date.)})]
+                                                 :at (if said-at (inst said-at) (java.util.Date.))})]
       (write-stores! {path [e]} {})
       (:name e))))
 

@@ -71,6 +71,7 @@ Modes define the interaction loop — who drives, what the LLM produces, and wha
 | `#=navigate` | Pair programming — LLM steers, you type    | direction, not code        |
 | `#=record`   | Knowledge needs documenting                | capture, not invent        |
 | `#=curate`   | A session's claims need review             | the user's picks, no code  |
+| `#=backfill` | A session predates `#rdf`                  | the session's stores only  |
 | `#=mentor`   | You want to learn while building           | explain, never just answer |
 | `#=probe`    | You want to think it through yourself      | questions only             |
 | `#=tour`     | You want to understand existing code       | your model, not changes    |
@@ -230,6 +231,7 @@ Each mode has a capitalized composite that bundles a curated default methodology
 | `#Navigate` | `#=navigate #legible #concise`                                                                      |
 | `#Record`   | `#=record #legible #concise`                                                                        |
 | `#Curate`   | `#=curate #provenance #coherence #legible #concise`                                                 |
+| `#Backfill` | `#=backfill #provenance #coherence #legible #concise`                                               |
 | `#Route`    | `#=route #coherence #legible #concise`                                                              |
 
 Stack behaviors on top: `#Debug #deep`, `#Code #subtract`, `#Frame #factor`.

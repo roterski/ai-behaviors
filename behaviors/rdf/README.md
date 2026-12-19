@@ -24,6 +24,8 @@ Record what the user decides and what you choose as RDF-star claims, in the sess
 
 A project's own stores: `ai-behaviors-rdf init` creates `store/rdf/<kind>.edn` under `store/root.compose.edn` (copying the pinned `usages/` into a project without one); `ai-behaviors-rdf unconfirmed` and `ai-behaviors-rdf check` run simple-made-automated's `bb unconfirmed` and `bb check` from the same pin, in any project; `check` also checks stores git doesn't track yet, which `bb check` skips. simple-made-automated's merge driver and pre-commit hook (`bb setup`) exist only there: elsewhere, two branches that both write a store conflict as text.
 
+History from before `#rdf` was on: `#=backfill` records a session's past pages, transcript and code into its stores. `ai-behaviors-rdf sidecar <session> <page>@<rev> --kind <kind>` copies a saved revision's questions and options into the sidecar `#rdf` would have written, and `ai-behaviors-rdf confirm --at <instant>` dates a confirmation when the user said it.
+
 ## Usage
 
 - `#Design #html #decision-ready #rdf` — every answer on the design pages recorded, with its alternatives

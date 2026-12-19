@@ -825,8 +825,9 @@ assert_not_contains "$OUT" "<behavior-catalog>" && \
 
 run_test "catalog_groups_modes_composites_modifiers"
 OUT=$(invoke "#Route" | context_of)
-assert_contains "$OUT" $'## Modes\n#=code — Write production code. Ship working software.' && \
-  assert_contains "$OUT" $'## Composites\n#Code → #=code' && \
+assert_contains "$OUT" $'## Modes\n#=backfill — Record a session\'s history' && \
+  assert_contains "$OUT" "#=code — Write production code. Ship working software." && \
+  assert_contains "$OUT" $'## Composites\n#Backfill → #=backfill' && \
   assert_contains "$OUT" "#Route → #=route #coherence #legible #concise" && \
   assert_contains "$OUT" "#challenge — Find the flaws. Nothing gets a free pass." && pass
 
