@@ -6,6 +6,7 @@
      :questions {\"writer\" {:kind \"assumptions\"            ; optional, overrides the page's
                            :description \"Who writes …?\"
                            :options {\"hybrid\" {:description \"D. Hybrid\" :pick-if \"…\"}}}
+                 \"f0\"    {:options {\"fix\" {}} :left-out [\"defer\"]}       ; backfill: an answer left out is deferred
                  \"f1\"    {:description \"The draft crashes on X\"         ; a finding: its bug, and options marking
                            :bug {:description \"…\" :symptom \"…\"         ; :bug :open or :bug :workaround
                                  :affects {\"draft\" \"draft.clj\"} :reproduced-on [\"a-test\"]}
@@ -500,7 +501,8 @@
   or when its answers both close a bug and add to it (`refuse-closing-and-adding!`).
   Post: one asserted person claim per question answered with an option, in the store of the question's kind,
   or in bugs for an option marked :bug :open or :fixed; nothing for a bug the person already closed (in :already),
-  nor for deferred, moot or ruled-out questions;
+  nor for deferred (an answer with a value its sidecar's :left-out lists, a backfilled Defer, among them), moot or
+  ruled-out questions;
   every answered question ID the latest sidecar doesn't list is in :unlisted, unrecorded."
   [{:keys [answers sidecars by] :as ctx}]
   (when-not (named? by)
@@ -554,6 +556,8 @@
                          (update :already into already))))
            (not (contains? (:questions sc) q))
            (throw (ex-info (str "The sidecar of revision " rev " lacks question " q) {:question q :rev rev}))
+           (and (string? v) (some #{v} (get-in sc [:questions q :left-out])))
+           (update acc :deferred conj q)
            (and (string? v) (contains? (get-in sc [:questions q :options]) v))
            (let [{:keys [kind entities claims bug]} (question-claims ctx sc q v note)
                  b       (get-in sc [:questions q])

@@ -47,6 +47,28 @@
     (is (= {"clj" {:description "Clojure"} "py" {:description "Python"}} (get-in qs ["lang" :options])))
     (is (empty? (get-in qs ["promote-x" :options])) "a checkbox with no value is a question with no options")))
 
+(deftest questions-read-html-channel-s-other-markup
+  (testing "a container is any element bearing data-question, nested ones included"
+    (is (= {"a" {:description "A?" :options {"x" {:description "X"}}}
+            "b" {:description "B?" :options {"y" {:description "Y"}}}}
+           (update-vals (sidecar/questions (str "<div data-question=\"a\"><h2>A?</h2><div><label><input type=\"radio\" data-decision=\"a\" value=\"x\"> X</label></div>"
+                                                "<div data-question=\"b\"><h3>B?</h3><label><input type=\"radio\" data-decision=\"b\" value=\"y\"> Y</label></div></div>"))
+                        #(dissoc % :first-label)))))
+  (testing "unquoted attribute values"
+    (is (= {"x" {:description "X"}}
+           (get-in (sidecar/questions "<section data-question=a><h2>A?</h2><label><input type=radio data-decision=a value=x> X</label></section>") ["a" :options]))))
+  (testing "every named character reference, numeric ones by code point"
+    (is (= "A \u2014 B\u2026 \ud83d\ude00 &nosuch;"
+           (get-in (sidecar/questions "<section data-question=\"a\"><h2>A &mdash; B&hellip; &#128512; &nosuch;</h2></section>") ["a" :description]))))
+  (testing "a label named by for= gives its text to the input"
+    (is (= {"x" {:description "The X option"}}
+           (get-in (sidecar/questions "<section data-question=\"a\"><h2>A?</h2><input id=\"i1\" type=\"radio\" data-decision=\"a\" value=\"x\"><label for=\"i1\">The X option</label></section>") ["a" :options]))))
+  (testing "a label starting with Pick if keeps its text as the description"
+    (is (= {"x" {:description "Pick if you dare: the bold one"}}
+           (get-in (sidecar/questions "<section data-question=\"a\"><h2>A?</h2><label><input type=\"radio\" data-decision=\"a\" value=\"x\"> Pick if you dare: the bold one</label></section>") ["a" :options]))))
+  (testing "markup-like text in a textarea isn't a question"
+    (is (= #{"a"} (set (keys (sidecar/questions "<section data-question=\"a\"><h2>A?</h2><textarea data-decision=\"a-note\">&lt;x&gt; <section data-question=\"zz\"></textarea></section>")))))))
+
 (defn- with-session
   "Calls (f root dir) in a temp project with the pinned usages, session s."
   [f]
@@ -68,6 +90,8 @@
         (is (= (str (io/file dir "p@2.claims.edn")) out))
         (is (= {:page "p" :rev 2 :kind "decisions"} (select-keys sc [:page :rev :kind])))
         (is (= #{"sqlite" "postgres"} (set (keys (get-in sc [:questions "store" :options])))) "defer left out")
+        (is (= ["defer"] (get-in sc [:questions "store" :left-out])) "and listed, for draft to defer")
+        (is (nil? (get-in sc [:questions "go" :left-out])) "only where the question had it")
         (testing "refuses, writing nothing"
           (is (thrown-with-msg? Exception #"never rewritten" (sidecar/write! dir "p@2" "decisions" #{})))
           (is (= bytes (slurp out)) "the existing sidecar is untouched")
@@ -96,6 +120,19 @@
         (is (:asserted? r) "the reader's pick, recorded from the copied sidecar")
         (is (= "Ann" (get-in r [:annotations :claim/by])))
         (is (= :person (get-in r [:annotations :claim/origin])))))))
+
+(deftest a-left-out-answer-is-deferred-not-recorded
+  (with-session
+    (fn [_ dir]
+      (spit (io/file dir "t@1.html") page-html)
+      (spit (io/file dir "decisions.jsonl")
+            (str (json/generate-string {"page" "t" "rev" 1 "id" "store" "value" "defer" "at" "2026-12-12T10:00:00Z"}) "\n"
+                 (json/generate-string {"page" "t" "rev" 1 "id" "status" "value" "done" "at" "2026-12-12T10:01:00Z"}) "\n"))
+      (sidecar/write! dir "t@1" "decisions" #{"defer"})
+      (let [d (session/write-draft! dir "t" {:by "Ann" :model "M"})]
+        (is (some #{"store"} (:deferred d)) "as the kit's Defer: deferred")
+        (is (empty? (:for-llm d)) "nothing for the LLM to record")
+        (is (empty? (get-in d [:claims "decisions"])))))))
 
 (def ^:private llm-choice
   {:entities {"decisions" [{:name :s.llm/db} {:name :s.llm/db.postgres}]}

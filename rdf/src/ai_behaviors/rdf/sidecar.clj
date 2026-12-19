@@ -1,104 +1,147 @@
 (ns ai-behaviors.rdf.sidecar
   "A sidecar, <page>@<rev>.claims.edn, built from a saved revision of an html-channel page, for pages answered
-  before #rdf was on (#=backfill). Mechanical: every <section data-question=ID> is a question, its first heading's
-  text the question's :description (with no heading, its first label's: a lone checkbox's); each control bearing data-decision=ID (an input in a label, a button with
-  data-choice, a select's options) is one of its options, its label's text the option's :description, copied,
-  whitespace collapsed. A label's text from \"Pick if\" on is the option's :pick-if, up to the next \" · \".
+  before #rdf was on (#=backfill). Mechanical: every element bearing data-question=ID (html-channel's question
+  container, a section or a div) is a question, its first heading's text the question's :description (with no
+  heading, its first label's: a lone checkbox's); each control bearing data-decision=ID (an input in a label or
+  named by a label's for=, a button with data-choice, a select's options) is one of its options, its label's text
+  the option's :description, copied, character references decoded, whitespace collapsed. A \"Pick if\" after other
+  text in a label starts the option's :pick-if, up to the next \" · \".
   Sections condition and condition-text aren't questions; inputs whose data-decision isn't their section's ID
   (notes, <ID>-confidence) aren't options."
   (:require [babashka.fs :as fs]
+            [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.pprint :refer [pprint]]
             [clojure.string :as str]))
 
 (def ^:private not-questions #{"condition" "condition-text"})
 
-(def ^:private entities {"amp" "&" "lt" "<" "gt" ">" "quot" "\"" "apos" "'" "#39" "'" "nbsp" " "})
+(def ^:private named-entities
+  (delay (edn/read-string (slurp (io/resource "ai_behaviors/rdf/html_entities.edn")))))
 
-(defn- decode [s]
-  (str/replace s #"&(#x[0-9a-fA-F]+|#[0-9]+|[a-zA-Z]+);"
+(defn- code-point [n] (when (<= 1 n 0x10FFFF) (String. (Character/toChars (int n)))))
+
+(defn- decode
+  "`s` with its character references replaced: every HTML named one (html_entities.edn), and numeric ones by code
+  point; one that names no character stays as written."
+  [s]
+  (str/replace s #"&(#[xX][0-9a-fA-F]{1,8}|#[0-9]{1,10}|[a-zA-Z][a-zA-Z0-9]*);"
                (fn [[m e]]
-                 (cond (entities e)                 (entities e)
-                       (str/starts-with? e "#x")    (str (char (Long/parseLong (subs e 2) 16)))
-                       (re-matches #"#[0-9]+" e)    (str (char (Long/parseLong (subs e 1))))
-                       :else                        m))))
+                 (or (cond (re-matches #"#[xX].*" e) (code-point (Long/parseLong (subs e 2) 16))
+                           (str/starts-with? e "#")  (code-point (Long/parseLong (subs e 1)))
+                           :else                     (@named-entities e))
+                     m))))
 
 (defn- collapse [s] (str/trim (str/replace s #"\s+" " ")))
 
-(defn- tag
-  "{:name :close? :attrs} of a tag's text, or nil for a comment or doctype."
-  [t]
-  (when-let [[_ close? nm] (re-find #"^<(/?)([a-zA-Z][a-zA-Z0-9]*)" t)]
-    {:name   (str/lower-case nm)
-     :close? (= "/" close?)
-     :attrs  (into {} (for [[_ k v1 v2] (re-seq #"([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*(?:\"([^\"]*)\"|'([^']*)')" t)]
-                        [(str/lower-case k) (decode (or v1 v2))]))}))
+(def ^:private void-elements #{"area" "base" "br" "col" "embed" "hr" "img" "input" "link" "meta" "source" "track" "wbr"})
 
-(defn- option [text]
-  (let [i (str/index-of text "Pick if")]
+(defn- tag
+  "{:name :close? :void? :attrs} of a tag's text, or nil for a comment or doctype. Attribute values quoted or not."
+  [t]
+  (when-let [[_ close? nm] (re-find #"^<(/?)([a-zA-Z][a-zA-Z0-9-]*)" t)]
+    (let [nm (str/lower-case nm)]
+      {:name   nm
+       :close? (= "/" close?)
+       :void?  (or (contains? void-elements nm) (str/ends-with? t "/>"))
+       :attrs  (into {} (for [[_ k v1 v2 v3] (re-seq #"\s([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s\"'=<>`]+))" t)]
+                          [(str/lower-case k) (decode (or v1 v2 (str/replace (or v3 "") #"/$" "")))]))})))
+
+(defn- option
+  "{:description :pick-if} of an option's label text: a \"Pick if\" after other text starts its pick-if,
+  up to the next \" · \"; with none, the whole text is the description."
+  [text]
+  (let [i (str/index-of text "Pick if" 1)]
     (if (nil? i)
       {:description text}
       (let [pick (-> (subs text i) (str/replace #"^Pick if:?\s*" "") (str/split #" · ") first str/trim)]
         (cond-> {:description (str/trim (subs text 0 i))}
           (seq pick) (assoc :pick-if pick))))))
 
+(defn- open-element
+  "`st` after an opening tag `g`: each open container of that element counts it (its close must match), and an
+  element bearing data-question opens a container (its ID nil for condition and condition-text)."
+  [st g]
+  (let [st (update st :containers (fn [cs] (mapv #(cond-> % (= (:el %) (:name g)) (update :depth inc)) cs)))]
+    (if-let [id (get-in g [:attrs "data-question"])]
+      (let [id (when-not (not-questions id) id)]
+        (cond-> (update st :containers conj {:el (:name g) :depth 1 :id id})
+          id (update-in [:qs id] #(or % {}))))
+      st)))
+
+(defn- close-element [st g]
+  (update st :containers (fn [cs] (into [] (comp (map #(cond-> % (= (:el %) (:name g)) (update :depth dec)))
+                                                 (filter #(pos? (:depth %))))
+                                        cs))))
+
+(defn- resolve-label-fors
+  "Each question's options that a <label for=id> names, given that label's text."
+  [{:keys [qs labels]}]
+  (into {} (for [[id q] qs]
+             [id (reduce (fn [q [input-id v]]
+                           (if-let [text (labels input-id)] (assoc-in q [:options v] (option text)) q))
+                         (dissoc q :by-id) (:by-id q))])))
+
 (defn questions
   "{ID {:description :options {value {:description :pick-if}}}} of a saved page's html: see the ns doc."
   [html]
-  (loop [[t & more] (re-seq #"(?s)<!--.*?-->|<script.*?</script>|<style.*?</style>|<[^>]+>|[^<]+" html)
-         st {:sections [] :qs {} :capture nil}]
+  (loop [[t & more] (re-seq #"(?s)<!--.*?-->|<script.*?</script>|<style.*?</style>|<textarea.*?</textarea>|<[^>]+>|[^<]+" html)
+         st {:containers [] :qs {} :labels {} :capture nil}]
     (if (nil? t)
-      (:qs st)
-      (let [g     (when (str/starts-with? t "<") (tag t))
-            q     (some identity (rseq (:sections st)))
+      (resolve-label-fors st)
+      (let [g     (when (and (str/starts-with? t "<") (not (re-find #"(?i)^<textarea" t))) (tag t))
+            q     (:id (peek (:containers st)))
             ctl?  #(and q (= q (get-in g [:attrs "data-decision"])))
             cap   (:capture st)
             st    (cond
                     (nil? g)
                     (cond-> st (and cap (not (str/starts-with? t "<"))) (update-in [:capture :text] str (decode t)))
 
-                    (and (= "section" (:name g)) (not (:close? g)))
-                    (let [id (get-in g [:attrs "data-question"])
-                          id (when-not (not-questions id) id)]
-                      (cond-> (update st :sections conj id)
-                        id (update-in [:qs id] #(or % {}))))
-
-                    (and (= "section" (:name g)) (:close? g))
-                    (update st :sections #(if (seq %) (pop %) %))
-
-                    (and q (re-matches #"h[1-6]" (:name g)) (not (:close? g)) (nil? cap)
-                         (not (contains? (get-in st [:qs q]) :description)))
-                    (assoc st :capture {:kind :heading :end (str "/" (:name g)) :q q :text ""})
-
-                    (and q (#{"label" "button" "option"} (:name g)) (not (:close? g)) (nil? cap))
-                    (assoc st :capture {:kind (keyword (:name g)) :end (str "/" (:name g)) :q q :text ""
-                                        :value (case (:name g)
-                                                 "button" (when (ctl?) (get-in g [:attrs "data-choice"]))
-                                                 "option" (when (:select st) (get-in g [:attrs "value"]))
-                                                 nil)})
-
-                    (and (= "select" (:name g)) (not (:close? g)))
-                    (assoc st :select (ctl?))
-
-                    (and (= "select" (:name g)) (:close? g))
-                    (dissoc st :select)
-
-                    (and (= "input" (:name g)) (ctl?) (get-in g [:attrs "value"]))
-                    (if (= :label (:kind cap))
-                      (assoc-in st [:capture :value] (get-in g [:attrs "value"]))
-                      (assoc-in st [:qs q :options (get-in g [:attrs "value"])] {:description (get-in g [:attrs "value"])}))
-
                     (and cap (:close? g) (= (:end cap) (str "/" (:name g))))
-                    (let [text (collapse (:text cap))]
-                      (cond-> (dissoc st :capture)
+                    (let [text (collapse (:text cap))
+                          st   (close-element (dissoc st :capture) g)]
+                      (cond-> st
                         (= :heading (:kind cap))
                         (assoc-in [:qs (:q cap) :description] text)
                         (and (= :label (:kind cap)) (not (contains? (get-in st [:qs (:q cap)]) :first-label)))
                         (assoc-in [:qs (:q cap) :first-label] text)
+                        (and (= :label (:kind cap)) (:for cap) (not (:value cap)))
+                        (assoc-in [:labels (:for cap)] text)
                         (and (not= :heading (:kind cap)) (:value cap))
                         (assoc-in [:qs (:q cap) :options (:value cap)] (option text))))
 
-                    :else st)]
+                    (:close? g)
+                    (cond-> (close-element st g) (= "select" (:name g)) (dissoc :select))
+
+                    (:void? g)
+                    (if (and (= "input" (:name g)) (ctl?) (get-in g [:attrs "value"]))
+                      (let [v (get-in g [:attrs "value"])]
+                        (if (= :label (:kind cap))
+                          (assoc-in st [:capture :value] v)
+                          (cond-> (assoc-in st [:qs q :options v] {:description v})
+                            (get-in g [:attrs "id"]) (assoc-in [:qs q :by-id (get-in g [:attrs "id"])] v))))
+                      st)
+
+                    :else
+                    (let [st (open-element st g)
+                          q  (:id (peek (:containers st)))]
+                      (cond
+                        (and q (re-matches #"h[1-6]" (:name g)) (nil? cap)
+                             (not (contains? (get-in st [:qs q]) :description)))
+                        (assoc st :capture {:kind :heading :end (str "/" (:name g)) :q q :text ""})
+
+                        (and q (#{"label" "button" "option"} (:name g)) (nil? cap))
+                        (assoc st :capture {:kind (keyword (:name g)) :end (str "/" (:name g)) :q q :text ""
+                                            :for (when (= "label" (:name g)) (get-in g [:attrs "for"]))
+                                            :value (case (:name g)
+                                                     "button" (when (ctl?) (get-in g [:attrs "data-choice"]))
+                                                     "option" (when (:select st) (get-in g [:attrs "value"]))
+                                                     nil)})
+
+                        (= "select" (:name g))
+                        (assoc st :select (ctl?))
+
+                        :else st)))]
         (recur more st)))))
 
 (defn- sorted [qs]
@@ -106,13 +149,14 @@
         (for [[id q] qs
               :let [q (cond-> q (and (not (:description q)) (:first-label q)) (assoc :description (:first-label q)))]]
           [id (into (sorted-map)
-                    (cond-> (select-keys q [:description])
+                    (cond-> (select-keys q [:description :left-out])
                       (seq (:options q)) (assoc :options (into (sorted-map)
                                                                (for [[v o] (:options q)] [v (into (sorted-map) o)])))))])))
 
 (defn write!
   "Writes <session-dir>/<page>@<rev>.claims.edn from the saved revision <session-dir>/<page>@<rev>.html, of kind
-  `kind`, leaving out options whose value is in `leave-out` (a finding's defer, which records nothing). Returns its path.
+  `kind`, leaving out options whose value is in `leave-out` (a finding's defer, which records nothing): each such
+  question lists them under :left-out, and draft defers an answer with one. Returns its path.
   Pure in the revision: the same file gives the same bytes. Throws, writing nothing, when `page-rev` isn't
   <page>@<rev>, the revision isn't saved, its sidecar exists (a sidecar is never rewritten), or it has no
   data-question section (an older page: the LLM reads it instead)."
@@ -126,6 +170,9 @@
     (let [qs (questions (slurp html))]
       (when (empty? qs)
         (throw (ex-info (str html " has no data-question section: an older page, for the LLM to read") {:file (str html)})))
-      (let [qs (update-vals qs #(update % :options (fn [os] (apply dissoc os leave-out))))]
+      (let [qs (update-vals qs (fn [q]
+                                 (let [gone (sort (filter (set leave-out) (keys (:options q))))]
+                                   (cond-> (update q :options #(apply dissoc % leave-out))
+                                     (seq gone) (assoc :left-out (vec gone))))))]
         (spit out (with-out-str (pprint (sorted-map :page page :rev (parse-long rev) :kind kind :questions (sorted qs)))))
         (str out)))))
