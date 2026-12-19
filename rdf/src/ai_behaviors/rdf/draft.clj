@@ -487,7 +487,8 @@
   {:model m :entities {kind [...]} :claims {kind [...]}
    :deferred [q] :moot [q] :ruled-out [{:question :value}] :for-llm [{:question :rev :value :note}]
    :unlisted [{:question :value :note}] :already [name] :updates [name] :still-affecting [{:bug :claim :by}]}; a proposal left unanswered is in :deferred,
-  one with only a note in :for-llm as {:proposal id :rev :note}. A proposal's answer is re-rated against the person's
+  one with only a note in :for-llm as {:proposal id :rev :note}, and a deferred question's note there too, as
+  {:question q :rev :deferred <its left-out value> :note}: deferring records no answer, but the note may imply claims. A proposal's answer is re-rated against the person's
   earlier acts on it (`restatement`): an act that already stands is in :already, not drafted again; entries that
   restate or withdraw recorded ones are drafted under their recorded names, listed in :updates.
   A rating value two answers define is drafted once.
@@ -557,7 +558,8 @@
            (not (contains? (:questions sc) q))
            (throw (ex-info (str "The sidecar of revision " rev " lacks question " q) {:question q :rev rev}))
            (and (string? v) (some #{v} (get-in sc [:questions q :left-out])))
-           (update acc :deferred conj q)
+           (cond-> (update acc :deferred conj q)
+             (not (blank? note)) (update :for-llm conj {:question q :rev rev :deferred v :note note}))
            (and (string? v) (contains? (get-in sc [:questions q :options]) v))
            (let [{:keys [kind entities claims bug]} (question-claims ctx sc q v note)
                  b       (get-in sc [:questions q])

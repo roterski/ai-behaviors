@@ -6,7 +6,7 @@
   label, or a select's); each control bearing data-decision=ID (an input in a label or named by a label's for=, a
   button with data-choice, a select's options, any of them inside a label too) is one of its options, its label's
   text the option's :description, copied, character references decoded, whitespace collapsed. A quoted attribute
-  value may hold >. A \"Pick if\" after other
+  value may hold >; a < that starts no tag is text, and an option's end tag may be left out. A \"Pick if\" after other
   text in a label starts the option's :pick-if, up to the next \" · \".
   Sections condition and condition-text aren't questions; inputs whose data-decision isn't their section's ID
   (notes, <ID>-confidence) aren't options."
@@ -98,33 +98,51 @@
     "option" (when (:select st) (get-in g [:attrs "value"]))
     nil))
 
+(defn- end-capture
+  "`st` after the end tag of capture `cap`'s element, named `nm`: an outer capture comes back, and the captured text
+  becomes a heading's question :description, a label's first-label or for= text, or a control's option."
+  [st cap nm]
+  (let [text (collapse (:text cap))
+        st   (close-element (cond-> (dissoc st :capture) (:outer cap) (assoc :capture (:outer cap))) {:name nm})]
+    (cond-> st
+      (= :heading (:kind cap))
+      (assoc-in [:qs (:q cap) :description] text)
+      (and (= :label (:kind cap)) (not (contains? (get-in st [:qs (:q cap)]) :first-label)))
+      (assoc-in [:qs (:q cap) :first-label] {:text text :option? (boolean (or (:for cap) (:value cap)))})
+      (and (= :label (:kind cap)) (:for cap) (not (:value cap)))
+      (assoc-in [:labels (:for cap)] text)
+      (and (not= :heading (:kind cap)) (:value cap))
+      (assoc-in [:qs (:q cap) :options (:value cap)] (option text)))))
+
+(defn- ends-option?
+  "Whether tag `g` ends an open <option> whose end tag was left out, as HTML allows: the next option or optgroup, an
+  hr, or the end of its select, optgroup or datalist."
+  [g]
+  (if (:close? g)
+    (contains? #{"select" "optgroup" "datalist"} (:name g))
+    (contains? #{"option" "optgroup" "hr"} (:name g))))
+
 (defn questions
   "{ID {:description :options {value {:description :pick-if}}}} of a saved page's html: see the ns doc."
   [html]
-  (loop [[t & more] (re-seq #"(?s)<!--.*?-->|<script.*?</script>|<style.*?</style>|<textarea.*?</textarea>|<[a-zA-Z/!?](?:=\s*\"[^\"]*\"|=\s*'[^']*'|[^>])*>|[^<]+" html)
+  (loop [[t & more] (re-seq #"(?s)<!--.*?-->|<script.*?</script>|<style.*?</style>|<textarea.*?</textarea>|<[a-zA-Z/!?](?:=\s*\"[^\"]*\"|=\s*'[^']*'|[^>])*>|[^<]+|<" html)
          st {:containers [] :qs {} :labels {} :capture nil}]
     (if (nil? t)
       (finish st)
-      (let [g     (when (and (str/starts-with? t "<") (not (re-find #"(?i)^<textarea" t))) (tag t))
+      (let [text? (or (= "<" t) (not (str/starts-with? t "<")))
+            g     (when-not (or text? (re-find #"(?i)^<textarea" t)) (tag t))
+            st    (cond-> st
+                    (and g (= :option (get-in st [:capture :kind])) (ends-option? g))
+                    (end-capture (:capture st) "option"))
             q     (:id (peek (:containers st)))
             ctl?  #(and q (= q (get-in g [:attrs "data-decision"])))
             cap   (:capture st)
             st    (cond
                     (nil? g)
-                    (cond-> st (and cap (not (str/starts-with? t "<"))) (update-in [:capture :text] str (decode t)))
+                    (cond-> st (and cap text?) (update-in [:capture :text] str (decode t)))
 
                     (and cap (:close? g) (= (:end cap) (str "/" (:name g))))
-                    (let [text (collapse (:text cap))
-                          st   (close-element (cond-> (dissoc st :capture) (:outer cap) (assoc :capture (:outer cap))) g)]
-                      (cond-> st
-                        (= :heading (:kind cap))
-                        (assoc-in [:qs (:q cap) :description] text)
-                        (and (= :label (:kind cap)) (not (contains? (get-in st [:qs (:q cap)]) :first-label)))
-                        (assoc-in [:qs (:q cap) :first-label] {:text text :option? (boolean (or (:for cap) (:value cap)))})
-                        (and (= :label (:kind cap)) (:for cap) (not (:value cap)))
-                        (assoc-in [:labels (:for cap)] text)
-                        (and (not= :heading (:kind cap)) (:value cap))
-                        (assoc-in [:qs (:q cap) :options (:value cap)] (option text))))
+                    (end-capture st cap (:name g))
 
                     (:close? g)
                     (cond-> (close-element st g) (= "select" (:name g)) (dissoc :select))
