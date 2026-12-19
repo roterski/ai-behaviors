@@ -272,3 +272,26 @@
           (is (some #(= :s.k.claim/t.15 (:name %)) (get-in d [:claims "decisions"])))
           (is (not-any? #(= "choose…" (:description %)) (get-in d [:entities "decisions"])))
           (is (not-any? #(= :s.k.claim/t. (:name %)) (get-in d [:claims "decisions"]))))))))
+
+;; R16 (#=test): the blank-value rule's edges, all passing.
+
+(deftest placeholder-option-edges
+  (testing "a placeholder without its end tag, outside a label"
+    (is (= {"5" {:description "5 min"}}
+           (get-in (sidecar/questions (str "<section data-question=t><h2>T</h2><select data-decision=t>"
+                                           "<option value=\"\">choose…<option value=5>5 min</select></section>"))
+                   ["t" :options]))))
+  (testing "a blank radio named by a label's for=, and a button with data-choice \"\""
+    (is (= {"x" {:description "X opt"}}
+           (get-in (sidecar/questions (str "<section data-question=a><h2>A</h2><input id=n type=radio data-decision=a value=\"\">"
+                                           "<label for=n>None</label><input id=m type=radio data-decision=a value=x><label for=m>X opt</label></section>"))
+                   ["a" :options])))
+    (is (= {"y" {:description "Yes"}}
+           (get-in (sidecar/questions (str "<section data-question=g><h2>G</h2><button data-decision=g data-choice=\"\">Nothing</button>"
+                                           "<button data-decision=g data-choice=y>Yes</button></section>"))
+                   ["g" :options]))))
+  (testing "only \"\" is blank: a value of spaces is still an option"
+    (is (= #{" " "x"}
+           (set (keys (get-in (sidecar/questions (str "<section data-question=a><h2>A</h2><label><input type=radio data-decision=a value=\" \"> Blank</label>"
+                                                      "<label><input type=radio data-decision=a value=x> X</label></section>"))
+                              ["a" :options])))))))
