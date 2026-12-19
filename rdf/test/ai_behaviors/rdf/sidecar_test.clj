@@ -160,3 +160,50 @@
           (is (= #inst "2026-12-12T14:35:00Z" (at)) "the message's time, not now")
           (session/rebuild! dir)
           (is (= #inst "2026-12-12T14:35:00Z" (at)) "and so after a rebuild"))))))
+
+;; R8 findings (#=test): each fails until its defect is fixed.
+
+(deftest control-in-label-a-select-or-button-inside-a-label-keeps-its-options
+  (testing "html-channel's kit example: a select inside a label (the ns doc: a select's options are options)"
+    (is (= {"5" {:description "5 min"} "15" {:description "15 min"}}
+           (get-in (sidecar/questions (str "<div data-question=\"t\"><label>TTL for entries <select data-decision=\"t\">"
+                                           "<option value=\"5\">5 min</option><option value=\"15\">15 min</option></select></label></div>"))
+                   ["t" :options]))))
+  (testing "a button with data-choice inside a label"
+    (is (= {"x" {:description "X"}}
+           (get-in (sidecar/questions "<section data-question=\"a\"><h2>A?</h2><label>Pick <button data-decision=\"a\" data-choice=\"x\">X</button></label></section>")
+                   ["a" :options]))))
+  (testing "so the reader's pick is drafted as theirs, not left for the LLM"
+    (with-session
+      (fn [_ dir]
+        (spit (io/file dir "k@1.html")
+              (str "<div data-question=\"t\"><label>TTL for entries <select data-decision=\"t\">"
+                   "<option value=\"5\">5 min</option><option value=\"15\">15 min</option></select></label></div>"))
+        (spit (io/file dir "decisions.jsonl")
+              (str (json/generate-string {"page" "k" "rev" 1 "id" "t" "value" "15" "at" "2026-12-12T10:00:00Z"}) "\n"
+                   (json/generate-string {"page" "k" "rev" 1 "id" "status" "value" "done" "at" "2026-12-12T10:01:00Z"}) "\n"))
+        (sidecar/write! dir "k@1" "decisions" #{})
+        (let [d (session/write-draft! dir "k" {:by "Ann" :model "M"})]
+          (is (empty? (:for-llm d)))
+          (is (some #(= :s.k.claim/t.15 (:name %)) (get-in d [:claims "decisions"]))))))))
+
+(deftest gt-in-attribute-a-quoted-greater-than-sign-doesn-t-end-the-tag
+  (testing "a label's title holding >: the option's description is the label's text"
+    (is (= {"x" {:description "X opt"}}
+           (get-in (sidecar/questions "<section data-question=\"a\"><h2>A?</h2><label title=\"open -> fix\"><input type=\"radio\" data-decision=\"a\" value=\"x\"> X opt</label></section>")
+                   ["a" :options]))))
+  (testing "an input with > in an attribute before its value: still an option"
+    (is (= {"x" {:description "X opt"}}
+           (get-in (sidecar/questions "<section data-question=\"a\"><h2>A?</h2><label><input title=\"1 > 0\" type=\"radio\" data-decision=\"a\" value=\"x\"> X opt</label></section>")
+                   ["a" :options])))))
+
+(deftest headingless-description-a-radio-question-without-heading-isn-t-described-by-its-first-option
+  (with-session
+    (fn [_ dir]
+      (spit (io/file dir "h@1.html")
+            (str "<fieldset data-question=\"a\"><legend>Which store?</legend>"
+                 "<label><input type=\"radio\" data-decision=\"a\" value=\"x\"> SQLite</label>"
+                 "<label><input type=\"radio\" data-decision=\"a\" value=\"y\"> Postgres</label></fieldset>"))
+      (let [sc (edn/read-string (slurp (sidecar/write! dir "h@1" "decisions" #{})))]
+        (is (not= "SQLite" (get-in sc [:questions "a" :description]))
+            "the first option's label is not the question")))))
