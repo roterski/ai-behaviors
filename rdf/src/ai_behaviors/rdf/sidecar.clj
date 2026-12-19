@@ -1,10 +1,12 @@
 (ns ai-behaviors.rdf.sidecar
   "A sidecar, <page>@<rev>.claims.edn, built from a saved revision of an html-channel page, for pages answered
   before #rdf was on (#=backfill). Mechanical: every element bearing data-question=ID (html-channel's question
-  container, a section or a div) is a question, its first heading's text the question's :description (with no
-  heading, its first label's: a lone checkbox's); each control bearing data-decision=ID (an input in a label or
-  named by a label's for=, a button with data-choice, a select's options) is one of its options, its label's text
-  the option's :description, copied, character references decoded, whitespace collapsed. A \"Pick if\" after other
+  container, a section, a div or a fieldset) is a question, its first heading's or legend's text the question's
+  :description (with neither, its first label's, unless that label names one of several options: a lone checkbox's
+  label, or a select's); each control bearing data-decision=ID (an input in a label or named by a label's for=, a
+  button with data-choice, a select's options, any of them inside a label too) is one of its options, its label's
+  text the option's :description, copied, character references decoded, whitespace collapsed. A quoted attribute
+  value may hold >. A \"Pick if\" after other
   text in a label starts the option's :pick-if, up to the next \" · \".
   Sections condition and condition-text aren't questions; inputs whose data-decision isn't their section's ID
   (notes, <ID>-confidence) aren't options."
@@ -74,21 +76,35 @@
                                                  (filter #(pos? (:depth %))))
                                         cs))))
 
-(defn- resolve-label-fors
-  "Each question's options that a <label for=id> names, given that label's text."
+(defn- finish
+  "Each question of `st` with the options that a <label for=id> names, given that label's text, and, lacking a
+  heading, described by its first label, unless that label names one of several options."
   [{:keys [qs labels]}]
-  (into {} (for [[id q] qs]
-             [id (reduce (fn [q [input-id v]]
-                           (if-let [text (labels input-id)] (assoc-in q [:options v] (option text)) q))
-                         (dissoc q :by-id) (:by-id q))])))
+  (into {} (for [[id q] qs
+                 :let [q (reduce (fn [q [input-id v]]
+                                   (if-let [text (labels input-id)] (assoc-in q [:options v] (option text)) q))
+                                 (dissoc q :by-id :first-label) (:by-id q))
+                       {:keys [text option?]} (:first-label (qs id))]]
+             [id (cond-> q
+                   (and text (not (contains? q :description)) (or (not option?) (<= (count (:options q)) 1)))
+                   (assoc :description text))])))
+
+(defn- control-value
+  "The option value an opening button or option `g` stands for, given whether it's a control of the open question
+  (`ctl?`): a button's data-choice, or an option's value in a select that is such a control; else nil."
+  [st g ctl?]
+  (case (:name g)
+    "button" (when ctl? (get-in g [:attrs "data-choice"]))
+    "option" (when (:select st) (get-in g [:attrs "value"]))
+    nil))
 
 (defn questions
   "{ID {:description :options {value {:description :pick-if}}}} of a saved page's html: see the ns doc."
   [html]
-  (loop [[t & more] (re-seq #"(?s)<!--.*?-->|<script.*?</script>|<style.*?</style>|<textarea.*?</textarea>|<[^>]+>|[^<]+" html)
+  (loop [[t & more] (re-seq #"(?s)<!--.*?-->|<script.*?</script>|<style.*?</style>|<textarea.*?</textarea>|<[a-zA-Z/!?](?:=\s*\"[^\"]*\"|=\s*'[^']*'|[^>])*>|[^<]+" html)
          st {:containers [] :qs {} :labels {} :capture nil}]
     (if (nil? t)
-      (resolve-label-fors st)
+      (finish st)
       (let [g     (when (and (str/starts-with? t "<") (not (re-find #"(?i)^<textarea" t))) (tag t))
             q     (:id (peek (:containers st)))
             ctl?  #(and q (= q (get-in g [:attrs "data-decision"])))
@@ -99,12 +115,12 @@
 
                     (and cap (:close? g) (= (:end cap) (str "/" (:name g))))
                     (let [text (collapse (:text cap))
-                          st   (close-element (dissoc st :capture) g)]
+                          st   (close-element (cond-> (dissoc st :capture) (:outer cap) (assoc :capture (:outer cap))) g)]
                       (cond-> st
                         (= :heading (:kind cap))
                         (assoc-in [:qs (:q cap) :description] text)
                         (and (= :label (:kind cap)) (not (contains? (get-in st [:qs (:q cap)]) :first-label)))
-                        (assoc-in [:qs (:q cap) :first-label] text)
+                        (assoc-in [:qs (:q cap) :first-label] {:text text :option? (boolean (or (:for cap) (:value cap)))})
                         (and (= :label (:kind cap)) (:for cap) (not (:value cap)))
                         (assoc-in [:labels (:for cap)] text)
                         (and (not= :heading (:kind cap)) (:value cap))
@@ -126,17 +142,18 @@
                     (let [st (open-element st g)
                           q  (:id (peek (:containers st)))]
                       (cond
-                        (and q (re-matches #"h[1-6]" (:name g)) (nil? cap)
+                        (and q (re-matches #"h[1-6]|legend" (:name g)) (nil? cap)
                              (not (contains? (get-in st [:qs q]) :description)))
                         (assoc st :capture {:kind :heading :end (str "/" (:name g)) :q q :text ""})
 
                         (and q (#{"label" "button" "option"} (:name g)) (nil? cap))
                         (assoc st :capture {:kind (keyword (:name g)) :end (str "/" (:name g)) :q q :text ""
                                             :for (when (= "label" (:name g)) (get-in g [:attrs "for"]))
-                                            :value (case (:name g)
-                                                     "button" (when (ctl?) (get-in g [:attrs "data-choice"]))
-                                                     "option" (when (:select st) (get-in g [:attrs "value"]))
-                                                     nil)})
+                                            :value (control-value st g (ctl?))})
+
+                        (and q (= :label (:kind cap)) (not (:value cap)) (control-value st g (ctl?)))
+                        (assoc st :capture {:kind (keyword (:name g)) :end (str "/" (:name g)) :q q :text ""
+                                            :value (control-value st g (ctl?)) :outer cap})
 
                         (= "select" (:name g))
                         (assoc st :select (ctl?))
@@ -146,8 +163,7 @@
 
 (defn- sorted [qs]
   (into (sorted-map)
-        (for [[id q] qs
-              :let [q (cond-> q (and (not (:description q)) (:first-label q)) (assoc :description (:first-label q)))]]
+        (for [[id q] qs]
           [id (into (sorted-map)
                     (cond-> (select-keys q [:description :left-out])
                       (seq (:options q)) (assoc :options (into (sorted-map)
