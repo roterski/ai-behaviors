@@ -89,9 +89,15 @@
                    (and text (not (contains? q :description)) (or (not option?) (<= (count (:options q)) 1)))
                    (assoc :description text))])))
 
+(defn- option-value
+  "Value `v` as an option's name, or nil when blank: a value \"\" (a select's placeholder) names no option."
+  [v]
+  (not-empty v))
+
 (defn- control-value
-  "The option value an opening button or option `g` stands for, given whether it's a control of the open question
-  (`ctl?`): a button's data-choice, or an option's value in a select that is such a control; else nil."
+  "The raw value an opening button or option `g` carries as a control of the open question, given whether it is one
+  (`ctl?`): a button's data-choice, or an option's value in a select that is such a control; else nil.
+  It may be \"\": `option-value` says whether it names an option."
   [st g ctl?]
   (case (:name g)
     "button" (when ctl? (get-in g [:attrs "data-choice"]))
@@ -148,12 +154,11 @@
                     (cond-> (close-element st g) (= "select" (:name g)) (dissoc :select))
 
                     (:void? g)
-                    (if (and (= "input" (:name g)) (ctl?) (get-in g [:attrs "value"]))
-                      (let [v (get-in g [:attrs "value"])]
-                        (if (= :label (:kind cap))
-                          (assoc-in st [:capture :value] v)
-                          (cond-> (assoc-in st [:qs q :options v] {:description v})
-                            (get-in g [:attrs "id"]) (assoc-in [:qs q :by-id (get-in g [:attrs "id"])] v))))
+                    (if-let [v (and (= "input" (:name g)) (ctl?) (option-value (get-in g [:attrs "value"])))]
+                      (if (= :label (:kind cap))
+                        (assoc-in st [:capture :value] v)
+                        (cond-> (assoc-in st [:qs q :options v] {:description v})
+                          (get-in g [:attrs "id"]) (assoc-in [:qs q :by-id (get-in g [:attrs "id"])] v)))
                       st)
 
                     :else
@@ -167,11 +172,11 @@
                         (and q (#{"label" "button" "option"} (:name g)) (nil? cap))
                         (assoc st :capture {:kind (keyword (:name g)) :end (str "/" (:name g)) :q q :text ""
                                             :for (when (= "label" (:name g)) (get-in g [:attrs "for"]))
-                                            :value (control-value st g (ctl?))})
+                                            :value (option-value (control-value st g (ctl?)))})
 
-                        (and q (= :label (:kind cap)) (not (:value cap)) (control-value st g (ctl?)))
+                        (and q (= :label (:kind cap)) (not (:value cap)) (some? (control-value st g (ctl?))))
                         (assoc st :capture {:kind (keyword (:name g)) :end (str "/" (:name g)) :q q :text ""
-                                            :value (control-value st g (ctl?)) :outer cap})
+                                            :value (option-value (control-value st g (ctl?))) :outer cap})
 
                         (= "select" (:name g))
                         (assoc st :select (ctl?))
