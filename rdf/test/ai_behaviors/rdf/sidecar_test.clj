@@ -207,3 +207,37 @@
       (let [sc (edn/read-string (slurp (sidecar/write! dir "h@1" "decisions" #{})))]
         (is (not= "SQLite" (get-in sc [:questions "a" :description]))
             "the first option's label is not the question")))))
+
+;; R14 findings (#=test): each fails until its defect is fixed.
+
+(deftest lt-dropped-a-bare-less-than-sign-is-kept-as-text
+  (testing "a < that starts no tag is text, as browsers show it"
+    (let [qs (sidecar/questions (str "<section data-question=\"a\"><h2>Latency < 5 ms?</h2>"
+                                     "<label><input type=\"radio\" data-decision=\"a\" value=\"x\"> x <= 5 ms</label>"
+                                     "<label><input type=\"radio\" data-decision=\"a\" value=\"y\"> y</label></section>"))]
+      (is (= "Latency < 5 ms?" (get-in qs ["a" :description])))
+      (is (= "x <= 5 ms" (get-in qs ["a" :options "x" :description])) "not \"x = 5 ms\""))))
+
+(deftest unclosed-option-an-option-without-its-end-tag-ends-at-the-next
+  (let [qs (sidecar/questions (str "<section data-question=\"t\"><h2>T</h2><select data-decision=\"t\">"
+                                   "<option value=\"5\">5 min<option value=\"15\">15 min</select></section>"
+                                   "<section data-question=\"u\"><h2>U</h2>"
+                                   "<label><input type=\"radio\" data-decision=\"u\" value=\"k\"> Keep</label></section>"))]
+    (testing "HTML lets </option> be left out: each option is still one"
+      (is (= {"5" {:description "5 min"} "15" {:description "15 min"}} (get-in qs ["t" :options]))))
+    (testing "and the next question is read as written"
+      (is (= "U" (get-in qs ["u" :description])))
+      (is (= {"k" {:description "Keep"}} (get-in qs ["u" :options]))))))
+
+(deftest defer-note-dropped-a-deferred-finding-s-note-isn-t-lost
+  (with-session
+    (fn [_ dir]
+      (spit (io/file dir "n@1.html") page-html)
+      (spit (io/file dir "decisions.jsonl")
+            (str (json/generate-string {"page" "n" "rev" 1 "id" "store" "value" "defer" "at" "2026-12-12T10:00:00Z"}) "\n"
+                 (json/generate-string {"page" "n" "rev" 1 "id" "store-note" "value" "after the launch" "at" "2026-12-12T10:00:30Z"}) "\n"
+                 (json/generate-string {"page" "n" "rev" 1 "id" "status" "value" "done" "at" "2026-12-12T10:01:00Z"}) "\n"))
+      (sidecar/write! dir "n@1" "decisions" #{"defer"})
+      (let [d (session/write-draft! dir "n" {:by "Ann" :model "M"})]
+        (is (some #{"store"} (:deferred d)))
+        (is (re-find #"after the launch" (pr-str d)) "the note reaches the LLM, as live #rdf hands it over")))))
