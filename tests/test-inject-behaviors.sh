@@ -1041,6 +1041,11 @@ assert_contains "$OUT" "# #relevant — Relevant" && \
   assert_contains "$OUT" "# #=test — Test" && \
   assert_contains "$OUT" "relevant ∩ {BelowBarAsFinding, DroppedFinding, KnownAsNew, ConvergedWithNewRelevantFinding, UnrecordedFinding} = ∅" && \
   assert_contains "$OUT" "a refusal that writes nothing is relevant only when documented use triggers it" && \
+  assert_contains "$OUT" "a finding that predates the change under test is below the bar (Change under test, below)" && \
+  assert_contains "$OUT" "Change under test: the change the prompt names (\"the changes since main\": main's merge base to HEAD, this loop's own commits included); none named → nothing predates it." && \
+  assert_contains "$OUT" "A finding predates it when its case also fails on the base's code, or the base already has a path that reaches it; one the change introduced or made reachable doesn't." && \
+  assert_contains "$OUT" "Below the bar its line is Not pursued, reason \"predates the change\"; promoted, it counts." && \
+  assert_contains "$OUT" "Lines already in the file keep their status; only findings first reported from now on are judged by it." && \
   assert_contains "$OUT" "It decides what is reported, not what is tried" && \
   assert_contains "$OUT" "The mode's ⊣ stands." && \
   assert_contains "$OUT" "Each round also re-runs the case of every line and sub-line in the findings file, whatever its status" && \

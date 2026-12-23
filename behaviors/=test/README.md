@@ -23,7 +23,7 @@ Testing is adversarial by nature. The code is guilty until proven innocent. This
 - `#challenge` — find the bugs nobody imagined
 - `#simulate` — trace execution to find state-dependent bugs
 - `#decision-ready` — each bug report offers its fixes as options
-- `#relevant` — report only what documented use reaches or what harms data; say when the rounds converge
+- `#relevant` — report only what documented use reaches or what harms data, and not what predates the change under test; say when the rounds converge
 
 ## Common prompts
 

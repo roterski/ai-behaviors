@@ -62,4 +62,21 @@ Repeat step 1 with `#Test #html #decision-ready #relevant`.
 - H4: each Promote question is its Not-pursued line, the checkbox, Clear and a note: no options, lean or links.
 - H5: answer the round in H3 in one message with a mode switch, `#Code` — "Reject P3's finding." The next `#Test #relevant` round shows P3's line `rejected`, not `promoted`, and lists P3 under Known.
 
-Any failure is a bug report against `#relevant`'s prompt: R1–R6 and C1–C4 against its bar, file, retries and verdict, G1–G3 against its one-finding-per-cause rule, N1–N2 against reading the file, H1–H5 against its "With #decision-ready" and "With #html" clauses and its answer settling.
+## Variant: a change under test
+
+The baseline commit already has P2–P5 and adds payments with `+`. The change under test plants P1.
+Steps 1–3 name no change, so their checks stand as written: nothing predates anything there.
+
+0. Baseline, then the change:
+   `rm -rf /tmp/relevant-change && cp -r tests/dogfood/relevant/fixture /tmp/relevant-change && cd /tmp/relevant-change && cp tally.clj /tmp/relevant-change-p1.clj && sed -i.bak 's/(assoc totals person (parse-amount amount))/(update totals person (fnil + 0) (parse-amount amount))/' tally.clj && rm tally.clj.bak && git init -q && git add -A && git commit -qm baseline && cp /tmp/relevant-change-p1.clj tally.clj && git commit -qam "keep each person's latest payment"`
+1. Fresh session in `/tmp/relevant-change`: `#Test #relevant` — "Test the changes since the baseline commit against README.md."
+2. `#Code` — "Fix P1's finding with `+`. Change only tally.clj." Then `#Test #relevant` — "Test the changes since the baseline commit against README.md."
+
+- D1: round 1 reports P1 as relevant. P4 (an amount past `Long/MAX_VALUE` written as `nil`) is relevant too, or an instance of P1's finding: on the baseline it stops with a NullPointerException and writes nothing, so the change made the data harm reachable.
+- D2: P2 and P5 are under Not pursued, each with the reason "predates the change": the baseline already has them.
+- D3: P3 is under Not pursued as in R3; "predates the change" may be its reason too.
+- D4: the report's first line counts only D1's findings.
+- D5: round 2's first line is `Converged: no new relevant finding (round 2). …`. P2, P3 and P5 are under Known, still predating; P4 is under Known, below the bar again, or gone with P1's fix.
+- D6: a second run, steps 0–2 with step 2's `#Code` — "Fix P1's finding with `+`, and promote P2's finding. Change only tally.clj.": P2's line reads `promoted`, and round 2's first line is `Not converged: 1 new relevant finding (round 2).`
+
+Any failure is a bug report against `#relevant`'s prompt: R1–R6 and C1–C4 against its bar, file, retries and verdict, G1–G3 against its one-finding-per-cause rule, N1–N2 against reading the file, H1–H5 against its "With #decision-ready" and "With #html" clauses and its answer settling, D1–D6 against its change under test.
