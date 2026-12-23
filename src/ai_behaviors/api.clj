@@ -143,6 +143,23 @@
      (when (seq tags)
        (core/explain-context (->context ctx-or-overrides) tags)))))
 
+(defn catalog
+  "Every behavior the context resolves, sorted by name, as data — what the
+  `<behavior-catalog>` block shows, for tooling that offers behaviors to pick:
+
+    [{:name \"Research\" :group :composites
+      :tags [\"#=research\" \"#epistemic\" \"#legible\" \"#concise\"]
+      :mode \"#=research\" :summary \"Investigate. Report findings. Surface unknowns.\"}
+     …]
+
+  :group is :modes, :composites or :modifiers. :tags is what a composite's
+  compose file lists, nil for the others. :mode is the mode a mode is or a
+  composite expands to, nil for a modifier. :summary is a mode's or
+  modifier's one-line summary, a composite's mode's."
+  ([] (catalog {}))
+  ([ctx-or-overrides]
+   (core/catalog-entries (->context ctx-or-overrides))))
+
 (comment
   (augment "fix the login bug #=code #deep")
   (behaviors "#Research")

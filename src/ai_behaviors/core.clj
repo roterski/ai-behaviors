@@ -301,19 +301,47 @@
         line line
         :else title))))
 
+(defn- mode-within
+  "The mode composite `name` expands to, or nil when it holds none or can't
+  expand (a cycle, an empty compose file): the catalog still lists it."
+  [ctx name]
+  (try (first (filter mode-tag? (:leaves (expand-tags ctx [(str "#" name)]))))
+       (catch clojure.lang.ExceptionInfo _ nil)))
+
+(defn catalog-entries
+  "Every behavior resolvable from `ctx`, sorted by name, as data:
+  {:name :group :tags :mode :summary}. :group is :modes, :composites or
+  :modifiers; :tags is what a composite's compose file lists (nil otherwise);
+  :mode is the mode a mode is or a composite expands to (nil otherwise);
+  :summary is a leaf's tagline, a composite's mode's tagline."
+  [ctx]
+  (vec (for [name (behavior-names ctx)
+             :let [compose (behavior-file ctx name "compose")
+                   tag (str "#" name)
+                   group (cond compose :composites
+                               (mode-tag? tag) :modes
+                               :else :modifiers)
+                   mode (case group
+                          :modes tag
+                          :composites (mode-within ctx name)
+                          nil)]]
+         {:name name
+          :group group
+          :tags (when compose (split-tags compose))
+          :mode mode
+          :summary (if compose
+                     (some->> mode (#(subs % 1)) (tagline ctx))
+                     (tagline ctx name))})))
+
 (defn catalog
   "The `<behavior-catalog>` block: modes, composites and modifiers, one line
   each."
   [ctx]
-  (let [entries (for [name (behavior-names ctx)
-                      :let [compose (behavior-file ctx name "compose")]]
-                  {:name name
-                   :group (cond compose :composites
-                                (mode-tag? (str "#" name)) :modes
-                                :else :modifiers)
-                   :line (if compose
-                           (str "#" name " → " (str/join " " (split-tags compose)))
-                           (str "#" name (some->> (tagline ctx name) (str " — "))))})
+  (let [entries (for [{:keys [name group tags summary]} (catalog-entries ctx)]
+                  {:group group
+                   :line (if (= :composites group)
+                           (str "#" name " → " (str/join " " tags))
+                           (str "#" name (some->> summary (str " — "))))})
         by-group (group-by :group entries)
         section (fn [heading group]
                   (when-let [es (seq (by-group group))]

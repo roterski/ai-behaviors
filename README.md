@@ -362,6 +362,9 @@ To apply behaviors to a prompt in your own program rather than through the hook,
 (ab/behaviors "#Review #challenge")  ; just the blocks, to send as a system message
 (ab/report    "ship it #Code #nope") ; {:tags … :leaves … :missing [#nope] :mode #=code …}
 (ab/explain   "#Frame #Code")        ; what the combination would do, rather than the instruction to do it
+(ab/catalog)                         ; every behavior as data, for tools that offer them to pick:
+;; => [{:name "Research" :group :composites :tags ["#=research" …] :mode "#=research"
+;;      :summary "Investigate. Report findings. Surface unknowns."} …]
 ```
 
 Runs on [babashka](https://babashka.org/) — `bb -e "(require '[ai-behaviors.api :as ab]) (println (ab/augment \"#Code #deep\"))"` from the repo root.

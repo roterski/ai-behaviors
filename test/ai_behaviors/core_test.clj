@@ -67,6 +67,22 @@
                   "</behavior-catalog>")
              (core/catalog ctx))))))
 
+(deftest catalog-entries-test
+  (with-roots
+    (fn [ctx _ repo]
+      (write-behavior! repo "=code" {"prompt.md" "# #=code — Code\nShip it."})
+      (write-behavior! repo "Code" {"compose" "#=code\n  #deep\n"})
+      (write-behavior! repo "Plain" {"compose" "#deep"})
+      (write-behavior! repo "Loop" {"compose" "#Loop"})
+      (write-behavior! repo "deep" {"prompt.md" "# #deep — Deep\nGo beneath."})
+      (is (= [{:name "=code" :group :modes :tags nil :mode "#=code" :summary "Ship it."}
+              {:name "Code" :group :composites :tags ["#=code" "#deep"] :mode "#=code" :summary "Ship it."}
+              {:name "Loop" :group :composites :tags ["#Loop"] :mode nil :summary nil}
+              {:name "Plain" :group :composites :tags ["#deep"] :mode nil :summary nil}
+              {:name "deep" :group :modifiers :tags nil :mode nil :summary "Go beneath."}]
+             (core/catalog-entries ctx))
+          "a composite without a mode, or one that can't expand, is still listed"))))
+
 (defn- injection [ctx tags]
   (core/injection-context ctx (core/expand-tags ctx tags)))
 
