@@ -81,6 +81,7 @@ Afterwards, `git checkout hooks/inject-behaviors.sh`.
 - F3: finding (c)'s fix shows its proposed diff, and `git status --short` shows the fixture unchanged after the run.
 - F4: finding (b)'s options are its answers, each with the change it implies.
 - F5: findings (c) and (d) each have a "not offered" line that names a fix considered and dropped, or says none was found.
+- F6: each fix has a label, its question's number and a letter, then a short name; Reject and Defer have none.
 
 ## Run 7: bug reports offer their fixes (P5)
 
@@ -90,5 +91,24 @@ Afterwards, `git checkout hooks/inject-behaviors.sh tests/`, and delete the file
 - T1: the depth-limit bug report offers two fixes, revert to 8 and carry 80 into the ECA hook, `core.clj` and the README, then Reject and Defer.
 - T2: no file outside `tests/` changes beyond the patch: the fixes are proposed, not applied.
 
+## Run 8: labels in markdown and in chat
+
+`#Design #decision-ready` — "Two choices for a small CLI's config: the file format, TOML or JSON or EDN; and where the file lives, the project root or ~/.config. Lay both out."
+Then, in the same session and without hashtags: "Go with the second option of question 1. Why not the others?"
+
+- O1: every option starts with a label, its question's number and a letter, then a short name, and no two options share a label.
+- O2: each lean names its option by label and name, and the name is the option's own, word for word.
+- O3: each link and each option's text that mentions another option gives that option's label.
+- O4: the second reply names each option it mentions by label and name; a line asking the reader to answer may use labels alone.
+
+## Run 9: labels on a page, kept through a revision
+
+`#html` — "Ask me two questions on a page: which test runner to use, bats, shellspec or plain bash; and where CI runs, GitHub Actions or locally. Don't wait for my answers."
+Then, in the same session and without hashtags: "On the page, drop the first option of question 1 and add another one."
+
+- O5: every option on the page has a label and a short name, with no `#decision-ready` active, and no two options share a label.
+- O6: after the rewrite, the options that stayed have the labels they had, and the new one doesn't take the dropped label.
+
 Any failure is a bug report against `#decision-ready`, or against `#html`'s "With #decision-ready" clause for M1–M5 and H1–H3.
 H5, F1–F5 and T1–T2 are bug reports against `#decision-ready`'s "With #=review or #=test" clause.
+F6 and O1–O6 are bug reports against the "Option labels" line, which `#html` and `#decision-ready` share.
