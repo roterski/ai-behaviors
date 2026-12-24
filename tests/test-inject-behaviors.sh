@@ -1003,7 +1003,7 @@ assert_contains "$OUT" "# #decision-ready — Decision-ready" && \
   assert_contains "$OUT" "UnlinkedQuestion" && \
   assert_contains "$OUT" "LeanWhereForbidden" && \
   assert_contains "$OUT" "Applies only where the output puts a choice to the user" && \
-  assert_contains "$OUT" "naming the other question and its answer by their words, a label only beside them" && \
+  assert_contains "$OUT" "naming the other question by its words and its answer by label and name" && \
   assert_contains "$OUT" "Mode that excludes Recommendations, Suggestions, Solutions or Opinions: no lean." && \
   assert_contains "$OUT" "confidence {confirmed, probable, uncertain, unknown}" && \
   assert_contains "$OUT" "source {research finding, established pattern, user input, domain analogy, LLM inference}" && \
@@ -1034,6 +1034,31 @@ assert_contains "$OUT" "# #decision-ready — Decision-ready" && \
   assert_contains "$OUT" "A diff with hunk choices is one question" && \
   assert_contains "$OUT" "naming it by file and lines" && \
   assert_not_contains "$OUT" "htmlChannel.record(id,null)" && pass
+
+run_test "html_and_decision_ready_share_option_labels"
+OPTION_LABELS=$(grep '^Option labels:' "$REPO_DIR/behaviors/html/prompt.md")
+assert_contains "$OPTION_LABELS" "each option written for its question starts with a label" && \
+  assert_eq "$OPTION_LABELS" "$(grep '^Option labels:' "$REPO_DIR/behaviors/decision-ready/prompt.md")" && pass
+
+run_test "html_alone_labels_options"
+OUT=$(invoke "#html" | context_of)
+assert_contains "$OUT" "Option labels: number the questions; each option written for its question starts with a label" && \
+  assert_contains "$OUT" "UnlabelledOption, MentionWithoutLabelAndName}" && pass
+
+run_test "html_option_labels_survive_second_turn"
+invoke "#html" >/dev/null
+OUT=$(invoke "go with the second option" | context_of)
+assert_contains "$OUT" "UnlabelledOption, MentionWithoutLabelAndName}" && pass
+
+run_test "decision_ready_alone_labels_options"
+OUT=$(invoke "#decision-ready" | context_of)
+assert_contains "$OUT" "Option labels: number the questions; each option written for its question starts with a label" && \
+  assert_contains "$OUT" "UnlabelledOption, MentionWithoutLabelAndName}" && pass
+
+run_test "decision_ready_option_labels_survive_second_turn"
+invoke "#decision-ready" >/dev/null
+OUT=$(invoke "go with the second option" | context_of)
+assert_contains "$OUT" "UnlabelledOption, MentionWithoutLabelAndName}" && pass
 
 run_test "relevant_injects_rules"
 OUT=$(invoke "#Test #relevant" | context_of)

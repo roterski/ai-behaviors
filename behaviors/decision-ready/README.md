@@ -19,13 +19,14 @@ Each question carries:
 |---|---|
 | Context | What's true now |
 | Alternatives | The options, plus what wasn't offered and why |
-| Links | How answering it changes other questions in the same output |
-| Lean | The option the LLM would pick, and why. Left out in modes that forbid recommendations: `#=research`, `#=tour`, `#=probe`, `#=frame`, `#=route` |
+| Links | How answering it changes other questions in the same output, naming the answer by its label and name |
+| Lean | The option the LLM would pick, by its label and name, and why. Left out in modes that forbid recommendations: `#=research`, `#=tour`, `#=probe`, `#=frame`, `#=route` |
 
 Each option carries:
 
 | Element | What it is |
 |---|---|
+| Label | The question's number and a letter, then a short name: `2A, Label and name`. Reject, Defer, Leave open, per-hunk choices, checkboxes and fields keep their plain names. A revised page, or a later reply that asks again, keeps its question numbers and labels, so a removed number or letter isn't reused |
 | Explanation | What the option is |
 | Own context | Only what differs from the question's context |
 | Pick this if | When it's the right one |
@@ -34,7 +35,10 @@ Each option carries:
 | Source | Research finding, established pattern, user input, domain analogy or LLM inference, as `#provenance` labels it |
 | Code and visuals | When they exist or can be made: repo code, captures, diagrams. An option that changes code shows its own diff, against the same base as its sibling options |
 
-The labels are the same with or without `#epistemic` and `#provenance`, so output reads the same either way.
+The confidence and source labels are the same with or without `#epistemic` and `#provenance`, so output reads the same either way.
+Every mention of an option, in a lean, a link, another option's text or a chat reply, gives its label and its name as written, so you can find it without matching wording.
+Later mentions in the same paragraph, and a line asking you to answer, may use the label alone.
+When a chat reply mentions options from two pages, it names the page.
 `#concise` still applies: it trims each sentence, not the elements.
 
 ## Output by channel

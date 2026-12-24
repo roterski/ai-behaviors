@@ -14,6 +14,7 @@ This behavior owns what each question offers and how the LLM reads your answers.
 ## Questions on a page
 
 - Every question has a note field below it: an answer the LLM didn't predict, or a comment. The LLM gets both your choice and your note.
+- Every option written for a question has a label and a short name, such as `2A, Label and name`. Leans, links and chat replies mention it by both, so you can find it without matching wording; a line asking you to answer may use the label alone. When a reply mentions options from two pages, it names the page. Question numbers and labels stay put when the page is revised or a later reply asks again, and a removed one isn't reused. Reject, Defer, Leave open, per-hunk choices, checkboxes and fields keep their plain names.
 - Clear, or clicking the chosen option again, takes back a choice and keeps your note.
 - A question with no choice and no note is deferred: the LLM names it in its reply and doesn't act on it.
 - A note alone is your answer. If it contradicts your choice, the LLM asks before acting.
