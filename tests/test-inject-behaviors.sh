@@ -1030,7 +1030,7 @@ assert_contains "$OUT" "# #decision-ready — Decision-ready" && \
   assert_contains "$OUT" "# #html — HTML" && \
   assert_contains "$OUT" "Question = each data-decision ID except status, notes, *-note, sources, hunks and moot." && \
   assert_contains "$OUT" "moot (the page's links that held, recorded on Done): a key ID → another answer made that question moot: name it as moot, not deferred, and don't act on its answer; with a note: ask before acting." && \
-  assert_contains "$OUT" "A key ID=VALUE whose option is the answer → the reader chose an option another answer rules out: ask before acting." && \
+  assert_contains "$OUT" "A key ID=VALUE whose option is the answer, or one of its picks → the reader chose an option another answer rules out: ask before acting." && \
   assert_contains "$OUT" "With #decision-ready: links between questions are CONVENTION's Moot section, never page script" && \
   assert_contains "$OUT" "With #html: a link that makes a question or option moot is its entry in the page's link list" && \
   assert_contains "$OUT" "write no \"Links:\" text for it" && \
