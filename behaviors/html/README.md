@@ -88,7 +88,7 @@ An answer carries over to a new revision of the page as long as its hunk didn't 
 - **Neither installed**: the LLM says so and falls back to markdown.
 
 `./install` and `./eca-install` install the `html-channel` command with `bbin` when it's on your PATH. Otherwise they print the command to run.
-`#html` needs html-channel 0.7.0 or newer (`html-channel version`); asking in place needs 0.10.0; revisions without a reload, kit attributes and live regions need 1.0.0.
+`#html` needs html-channel 0.7.0 or newer (`html-channel version`); asking in place needs 0.10.0; revisions without a reload, kit attributes and live regions need 1.0.0; multi-choice, ranking and rating questions need 1.1.0.
 Update with `bbin install io.github.roterski/html-channel`.
 
 ## Common prompts

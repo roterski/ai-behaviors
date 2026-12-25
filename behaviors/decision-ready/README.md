@@ -96,4 +96,4 @@ Update with `bbin install io.github.roterski/html-channel`.
 ## Known limitations
 
 - Nothing checks the elements against the code or the facts. Confidence and source labels make the basis visible, which is all the tag can do.
-- Options inside a `<select>`, checkboxes and text fields can't be moot one by one, and a link can't match an answer that contains a space, `=` or `|`.
+- Options inside a `<select>`, yes/no checkboxes and text fields can't be moot one by one (options of a multi-choice question can, from html-channel 1.1.0), and a link can't match an answer that contains a space, `=` or `|`.
