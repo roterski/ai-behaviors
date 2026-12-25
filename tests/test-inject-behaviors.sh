@@ -944,6 +944,12 @@ assert_contains "$OUT" "# #html — HTML" && \
   assert_contains "$OUT" "stale; name it by its answer and note, don't act on it" && \
   assert_contains "$OUT" "for each repo with overridden=true" && pass
 
+run_test "html_reads_several_answers"
+OUT=$(invoke "#=review #html" | context_of)
+assert_contains "$OUT" "from html-channel 1.1.0; below it, one question per option or item" && \
+  assert_contains "$OUT" "nothing ticked = unanswered → deferred" && \
+  assert_contains "$OUT" "whose option is the answer, or one of its picks" && pass
+
 run_test "explorable_injects_arc_contract_and_channels"
 OUT=$(invoke "#=research #explorable #html" | context_of)
 assert_contains "$OUT" "# #explorable — Explorable" && \
