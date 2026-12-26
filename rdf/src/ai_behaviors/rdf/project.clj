@@ -6,12 +6,14 @@
   (:require [ai-behaviors.rdf.session :as session]
             [babashka.fs :as fs]
             [babashka.process :refer [shell]]
+            [claims]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.string :as str]
             [convention-check :as cc]
             [edamame.core :as edamame]
             [rdf-star :as rs]
+            [revision-checked :as revision]
             [unconfirmed :as uc]))
 
 (def kinds "The kinds #rdf records, each a store init creates when none is named." ["decisions" "assumptions" "requirements" "bugs"])
@@ -151,10 +153,11 @@
 (defn check
   "simple-made-automated's bb check on the project whose git top is `top`, untracked stores included: bb check
   reads only what git tracks (it serves a pre-commit hook), while #=curate checks right after init and promote,
-  before anything is staged. Its checks run as bb check composes them (convention-check/run), over the tracked
+  before anything is staged. Its checks on the stores, on misplaced ratings and on :claims tags run, over the tracked
   roots and lone stores plus the untracked ones under store/ (`untracked-stores`): each check!ed, the roots' ratings checked for misplacement, and
-  :claims tags resolved against every one's names. Uses convention-check's private parts at the pinned commit.
-  Prints each failure to stderr; returns their count. With nothing untracked, the same failures as bb check.
+  :claims tags resolved against every one's names. Its checks on tests accepted for claims don't run here, and a tag
+  needs no acceptance: this tool records none. Uses convention-check's private parts at the pinned commit.
+  Prints each failure to stderr; returns their count.
   Pre: the process runs inside `top` (the tracked part reads the current directory's working tree),
   and the project has usages/rating.edn (init's copy, or its own)."
   [top]
@@ -166,11 +169,12 @@
         all-roots (concat roots (:roots untracked))
         axes      (cc/rating-axes (from-top cc/rating-usage))
         failures  (cond-> (into failures
-                                (mapcat #(#'cc/misplaced-ratings (from-top %) axes))
+                                (mapcat #(#'cc/misplaced-ratings (claims/reifiers (from-top %)) axes))
                                 (remove (set (map :path failures)) all-roots))
                     (empty? failures)
-                    (into (#'cc/unresolved-claims top (#'cc/clojure-files top)
-                                                  (#'cc/defined-names (map from-top (concat all-roots lone (:lone untracked)))))))]
+                    (into (#'cc/unresolved-claims (revision/readings top)
+                                                  (#'cc/defined-names (map from-top (concat all-roots lone (:lone untracked))))
+                                                  (constantly true))))]
     (binding [*out* *err*]
       (doseq [f failures] (prn f)))
     (count failures)))
