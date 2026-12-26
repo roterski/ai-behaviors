@@ -475,7 +475,7 @@ assert_contains "$OUT" "# #explorable — Explorable" && \
 run_test "eca_explorable_atlas_and_statecharts_agree"
 OUT=$(invoke "#explorable #atlas #statecharts #html" | context_of)
 assert_contains "$OUT" "with #atlas, no page: each interactive is a map node's \`interactive\` view" && \
-  assert_contains "$OUT" "With #explorable: a node whose goal needs doing gets an \`interactive\` view" && \
+  assert_contains "$OUT" "With #explorable: a node whose goal needs doing gets an \`interactive\` view, at most three before the reader asks for more" && \
   assert_contains "$OUT" "a chart is the interactive wherever a part is about state" && pass
 
 run_test "eca_explorable_under_frame_explains_from_conversation"
