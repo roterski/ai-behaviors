@@ -37,7 +37,7 @@ A map lives in the project (`ai/html-channel/atlas-<slug>/`) and can be reopened
 
 ## Requires
 
-`#html` needs the `concept-atlas` command and html-channel 0.4.0 or newer.
+`#html` needs the `concept-atlas` command and html-channel 1.2.0 or newer.
 `./install` and `./eca-install` install both with `bbin` when it's on your PATH. Otherwise:
 
 ```sh
@@ -51,10 +51,10 @@ bbin install io.github.roterski/concept-atlas
 - `#=research`: findings as a map, each node carrying its sources
 - `#=tour`: a codebase as a map of its parts
 - `#=mentor`: check questions on every node
+- `#explorable`: nodes whose goal needs doing get an `interactive` view you drive inside the map. Without `#html`, a diagram, a worked example or a question takes its place
 
 ## Doesn't combine well with
 
-- `#explorable`: one long page that goes all the way down; an atlas is many small nodes opened on demand. Pick one.
 - `#zoom`: both decide how depth is revealed.
 - `#file`: both claim the structured output.
 
