@@ -753,3 +753,19 @@
         (testing "answered again with fewer picks: only the final answer stands"
           (record-p! dir {"q" (a1 ["z"]) "sev.crash" (a1 nil) "sev.typo" (a1 "skip")})
           (is (= #{:s.p.claim/q.z :s.p.claim/sev-typo.skip} (asserted))))))))
+
+(deftest a-condition-changed-partway-records-per-answer
+  (with-real-usages
+    {:page "p" :rev 1 :kind "decisions" :questions {"q" {:options {"x" {}}} "r" {:options {"x" {}}}}}
+    (fn [_ dir]
+      (spit (io/file dir "decisions.jsonl")
+            (apply str (for [[id v m] [["condition" "tired" 1] ["q" "x" 2] ["ask" {"ask" "ask-1" "anchor" "r"} 3]
+                                       ["condition" "distracted" 4] ["r" "x" 5] ["status" "done" 6]
+                                       ["condition" "focused" 7]]]   ; after Done: not read
+                         (str (json/generate-string {"page" "p" "session" "s" "rev" 1 "id" id "value" v
+                                                     "at" (format "2026-12-26T10:%02d:00Z" m)}) "\n"))))
+      (is (= [] (:unlisted (session/write-draft! dir "p" {:by "Ann" :model "M"}))))
+      (session/record-page! dir "p")
+      (is (= {:s.p.claim/q.x :tired :s.p.claim/r.x :distracted}
+             (into {} (for [r (rs/reifiers (session/store-path dir "decisions"))]
+                        [(:name r) (get-in r [:annotations :claim/condition])])))))))

@@ -702,5 +702,42 @@
                         #"sev.crash is also a question" #(assoc % "sev.crash" {:options {"x" {}}})}]
     (is (thrown-with-msg? Exception why (run-draft (update-in rating [1 :questions] change) {})))))
 
+;; ---------------------------------------------------------------- the condition of each answer
+
+(defn- at-min [m] (format "2026-12-26T10:%02d:00Z" m))
+(defn- given [v m] {"value" v "rev" 1 "at" (at-min m)})
+(defn- said [id v m] {"id" id "value" v "at" (at-min m)})
+
+(defn- conditions-of
+  "{question [condition text]} of questions q1 to q3, answered at minutes 10, 20 and 30, under the log `conditions`."
+  [conditions]
+  (let [d (draft/draft {:session "s" :page "p" :by "Ann" :model "M" :conditions conditions
+                        :answers (into {"q1" (given "x" 10) "q2" (given ["x"] 20) "q3" (given "x" 30)}
+                                       (for [c conditions] [(c "id") (dissoc c "id")]))
+                        :sidecars {1 {:rev 1 :kind "decisions"
+                                      :questions (into {} (for [q ["q1" "q2" "q3"]] [q {:options {"x" {} "y" {}}}]))}}})]
+    (into {} (for [c (get-in d [:claims "decisions"]) :when (:rdf/asserted c)]
+               [(first (re-seq #"q\d" (name (:name c)))) ((juxt :claim/condition :claim/condition-text) c)]))))
+
+(deftest each-answer-has-the-condition-set-when-it-was-given
+  (testing "changed partway: the answers before the change keep the earlier one"
+    (is (= {"q1" [:tired nil] "q2" [:tired nil] "q3" [:distracted nil]}
+           (conditions-of [(said "condition" "tired" 1) (said "condition" "distracted" 25)]))))
+  (testing "set only later: answers from before it get the first one set"
+    (is (= {"q1" [:tired nil] "q2" [:tired nil] "q3" [:rushed nil]}
+           (conditions-of [(said "condition" "tired" 15) (said "condition" "rushed" 25)]))))
+  (testing "a mis-click corrected before answering leaves no trace; cleared for good, none after"
+    (is (= {"q1" [:tired nil] "q2" [nil nil] "q3" [nil nil]}
+           (conditions-of [(said "condition" "energized" 1) (said "condition" "tired" 2) (said "condition" nil 15)]))))
+  (testing "never set: none"
+    (is (= #{[nil nil]} (set (vals (conditions-of []))))))
+  (testing "other's text goes with other only, also when written just after an answer"
+    (is (= {"q1" [:other "in a noisy room"] "q2" [:tired nil] "q3" [:other "on a train"]}
+           (conditions-of [(said "condition" "other" 1) (said "condition-text" "in a noisy room" 11)
+                           (said "condition" "tired" 15) (said "condition" "other" 25) (said "condition-text" "on a train" 26)]))))
+  (testing "a text written for a later other isn't an earlier one's"
+    (is (= [:other nil] (get (conditions-of [(said "condition" "other" 1) (said "condition" "tired" 15)
+                                             (said "condition" "other" 25) (said "condition-text" "on a train" 26)]) "q1")))))
+
 (deftest asking-on-the-page-isnt-an-answer
   (is (= [] (:unlisted (run-draft several {"q" (a ["x"] 1) "ask" (a {"ask" "ask-1" "anchor" "q" "kind" "more"} 1) "asks" (a [] 1)})))))

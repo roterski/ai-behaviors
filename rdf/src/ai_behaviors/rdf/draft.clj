@@ -31,6 +31,8 @@
   pick, as :claim/alternativeTo takes one claim, and its basis names all the picks: the link states no preference among them.
   A rating's item is a question like any other (`with-rating-items`), named <rating>-<item>.
 
+  Each of the person's claims has the condition they had set when they gave that answer (`condition`).
+
   A proposal is a reifier the LLM recorded in the session's store of its kind before writing the page,
   answered by the person: a claim's \"confirm\" or \"reject\", or a rating's value (\"essentiality/essential\").
   The proposed value, or \"confirm\", is the person's confirmation on its triple (R-confirm); a rating's other value
@@ -151,13 +153,35 @@
   (or (confidence answers listed q)
       (when-let [r (get-in sc [:questions q :rating])] (confidence answers listed r))))
 
+(defn- in-force
+  "The line of `lines` (html-channel's log of one answer: [{\"value\" \"at\"}], in order) in force at instant `t`:
+  the last one up to `t`; when there's none, or it's blank, the first one after `t` that isn't. nil when neither."
+  [lines t]
+  (let [after?  #(pos? (compare (inst (get % "at")) t))
+        [before after] [(remove after? lines) (filter after? lines)]
+        given?  #(not (blank? (get % "value")))]
+    (or (when (some-> (last before) given?) (last before))
+        (first (filter given? after)))))
+
 (defn- condition
-  "The page's condition annotations. Throws when `condition` isn't one of `conditions`."
-  [answers]
-  (let [c (answer answers "condition") t (answer answers "condition-text")]
-    (cond-> {}
-      (not (blank? c)) (assoc :claim/condition (allowed! "condition" c conditions))
-      (not (blank? t)) (assoc :claim/condition-text t))))
+  "The condition annotations of an answer given at instant `t`: the condition set at that time, which the reader may
+  change partway through a page; for an answer given before they set any, the first they set after it.
+  :other comes with its text: the one in force before the condition next changes.
+  `conditions` is the page's log of condition and condition-text (inputs/page-state); without one, `answers`' last.
+  Throws when the condition isn't one of `conditions`' values (`allowed!`)."
+  [{log :conditions :keys [answers]} t]
+  (let [lines (group-by #(get % "id") (or log (for [id ["condition" "condition-text"] :when (get answers id)]
+                                                (assoc (get answers id) "id" id))))
+        line  (in-force (lines "condition") t)]
+    (when line
+      (let [c    (allowed! "condition" (get line "value") conditions)
+            next-change (second (drop-while #(not (identical? line %)) (lines "condition")))
+            text (when (= :other c)
+                   (in-force (cond->> (lines "condition-text")
+                               next-change (remove #(pos? (compare (inst (get % "at")) (inst (get next-change "at"))))))
+                             t))]
+        (cond-> {:claim/condition c}
+          text (assoc :claim/condition-text (get text "value")))))))
 
 (defn- question-entities
   "The question entity and its option entities, with their descriptions from sidecar `sc`."
@@ -265,7 +289,7 @@
      :bug      (bug-entries ctx sc q v note
                             (merge {:claim/by by :claim/origin :person :claim/at at :claim/evidence evidence}
                                    (when conf {:rating/confidence conf})
-                                   (condition answers)))
+                                   (condition ctx at)))
      :entities (question-entities ctx sc q)
      :claims   (into (vec
                       (for [[i v] (map-indexed vector picks)]
@@ -281,7 +305,7 @@
                                                ranked? (conj (str "Ranked " (inc i) " of " (count picks) " on page " page ", revision " rev ".")))
                               :claim/evidence evidence}
                              (when conf {:rating/confidence conf})
-                             (condition answers))))
+                             (condition ctx at))))
                      (for [o (sort (keys options)) :when (not-any? #{o} picks)]
                        {:name           (claim q o)
                         :rdf/subject    [:name (question q)]
@@ -374,7 +398,7 @@
         base   (merge {:claim/by by :claim/origin :person :claim/at (inst at)
                        :claim/evidence [(str "html-channel " session "/" page "@" rev)]}
                       (when conf {:rating/confidence conf})
-                      (condition answers))
+                      (condition ctx (inst at)))
         basis  (fn [fallback] [(if (blank? note) fallback note)])
         need-confidence! #(when-not conf
                             (throw (ex-info (str "Proposal " id " rates, and its answer has no confidence: set " id "-confidence") {:proposal id})))

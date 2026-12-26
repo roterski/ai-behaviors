@@ -289,12 +289,12 @@
   and `scs` ({rev sidecar}), else its sidecars in the session up to that Done's revision.
   Throws when there's no sidecar, or the answers log no such Done."
   [session-dir path-of page done-at scs {:keys [by model]}]
-  (let [answers (get (inputs/page-state session-dir page done-at) "decisions")
+  (let [{answers "decisions" conditions "conditions"} (inputs/page-state session-dir page done-at)
         scs     (or scs (sidecars session-dir page (done-rev answers)))]
     (when (empty? scs)
       (throw (ex-info (str "No " page "@<rev>.claims.edn in " session-dir " up to revision " (done-rev answers)
                            ": #rdf writes one with each revision") {:page page})))
-    (draft/draft (merge {:session (session-id session-dir) :page page :answers answers
+    (draft/draft (merge {:session (session-id session-dir) :page page :answers answers :conditions conditions
                          :sidecars scs :by by :model model}
                         (stores-context path-of scs)))))
 

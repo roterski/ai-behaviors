@@ -53,12 +53,14 @@
 
 (defn page-state
   "`page`'s answers as html-channel's decisions give them, as of the Done line at `done-at`:
-  {\"done\" true \"decisions\" {id {\"value\" \"rev\" \"at\"}}}, the page's lines up to and with that one,
-  the last per id. A line after it, answered without a Done since, isn't read (#html: nothing before Done).
+  {\"done\" true \"decisions\" {id {\"value\" \"rev\" \"at\"}} \"conditions\" [{\"id\" \"value\" \"at\"}]}, the page's lines
+  up to and with that one, the last per id; \"conditions\" has every line of condition and condition-text, in order,
+  as an answer is recorded with the one set when it was given. A line after it, answered without a Done since, isn't read (#html: nothing before Done).
   Throws when the log has no such Done line: the input names a Done the answers log lacks."
   [session-dir page done-at]
   (let [[before [done]] (split-with #(not (and (done-line? %) (= done-at (get % "at")))) (page-lines session-dir page))]
     (when-not done
       (throw (ex-info (str (answers-path session-dir) " has no Done on " page " at " done-at) {:page page :done-at done-at})))
     {"done"      true
+     "conditions" (into [] (comp (filter #(#{"condition" "condition-text"} (get % "id"))) (map #(select-keys % ["id" "value" "at"]))) before)
      "decisions" (reduce (fn [m l] (assoc m (get l "id") (select-keys l ["value" "rev" "at"]))) {} (concat before [done]))}))
