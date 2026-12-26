@@ -738,3 +738,18 @@
                               (session/promote! (session/store-path dir "bugs") project
                                                 {:s.p.bug/f :crash :s.component/x :a/b.c :s.component/y :a.b/c})))))))
 
+
+(deftest several-picks-and-a-rating-record-into-a-real-decisions-store
+  (with-real-usages
+    {:page "p" :rev 1 :kind "decisions"
+     :questions {"q"   {:description "Which?" :ranked true :options {"x" {} "y" {} "z" {}}}
+                 "sev" {:description "How much?" :options {"must" {} "skip" {}} :items {"crash" {} "typo" {}}}}}
+    (fn [_ dir]
+      (let [store    (session/store-path dir "decisions")
+            asserted #(set (rs/q store '[:find [?n ...] :where [?r :rdf/asserted true] [?r :name ?n]]))]
+        (is (= ["decisions"] (record-p! dir {"q" (a1 ["y" "x"]) "sev.crash" (a1 "must") "sev-confidence" (a1 "high")})))
+        (is (some? (rs/check! store)))
+        (is (= #{:s.p.claim/q.y :s.p.claim/q.x :s.p.claim/sev-crash.must} (asserted)))
+        (testing "answered again with fewer picks: only the final answer stands"
+          (record-p! dir {"q" (a1 ["z"]) "sev.crash" (a1 nil) "sev.typo" (a1 "skip")})
+          (is (= #{:s.p.claim/q.z :s.p.claim/sev-typo.skip} (asserted))))))))

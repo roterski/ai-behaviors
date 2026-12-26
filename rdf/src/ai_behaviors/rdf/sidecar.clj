@@ -8,6 +8,9 @@
   text the option's :description, copied, character references decoded, whitespace collapsed. A quoted attribute
   value may hold >; a < that starts no tag is text, and an option's end tag may be left out. A \"Pick if\" after other
   text in a label starts the option's :pick-if, up to the next \" · \".
+  A question whose container bears data-rank is :ranked. A rating (data-rate=ID, in ID's container) has its data-scale's
+  values as :options, described as the kit shows them, and its data-item elements as :items, a table row described by
+  its first cell, any other element by its text.
   Sections condition and condition-text aren't questions; inputs whose data-decision isn't their section's ID
   (notes, <ID>-confidence) aren't options."
   (:require [babashka.fs :as fs]
@@ -39,13 +42,15 @@
 (def ^:private void-elements #{"area" "base" "br" "col" "embed" "hr" "img" "input" "link" "meta" "source" "track" "wbr"})
 
 (defn- tag
-  "{:name :close? :void? :attrs} of a tag's text, or nil for a comment or doctype. Attribute values quoted or not."
+  "{:name :close? :void? :rank? :attrs} of a tag's text, or nil for a comment or doctype. Attribute values quoted or
+  not; an attribute without a value isn't in :attrs, and :rank? says whether data-rank, which has none, is there."
   [t]
   (when-let [[_ close? nm] (re-find #"^<(/?)([a-zA-Z][a-zA-Z0-9-]*)" t)]
     (let [nm (str/lower-case nm)]
       {:name   nm
        :close? (= "/" close?)
        :void?  (or (contains? void-elements nm) (str/ends-with? t "/>"))
+       :rank?  (boolean (re-find #"(?i)\sdata-rank(?=[\s=/>])" (str/replace t #"\"[^\"]*\"|'[^']*'" "\"\"")))
        :attrs  (into {} (for [[_ k v1 v2 v3] (re-seq #"\s([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s\"'=<>`]+))" t)]
                           [(str/lower-case k) (decode (or v1 v2 (str/replace (or v3 "") #"/$" "")))]))})))
 
@@ -68,7 +73,8 @@
     (if-let [id (get-in g [:attrs "data-question"])]
       (let [id (when-not (not-questions id) id)]
         (cond-> (update st :containers conj {:el (:name g) :depth 1 :id id})
-          id (update-in [:qs id] #(or % {}))))
+          id (update-in [:qs id] #(or % {}))
+          (and id (:rank? g)) (assoc-in [:qs id :ranked] true)))
       st)))
 
 (defn- close-element [st g]
@@ -104,6 +110,23 @@
     "option" (when (:select st) (get-in g [:attrs "value"]))
     nil))
 
+(defn- open-rating
+  "`st` after opening tag `g` of question `q`, a rating's parts read: data-rate=q gives the question its scale as
+  :options and empty :items; a data-item element in it is an item, captured, or for a table row awaited as :item
+  until its first cell opens, which is captured. nil when `g` is none of these."
+  [st g q]
+  (let [{rate "data-rate" scale "data-scale" item "data-item"} (:attrs g)
+        capture (fn [k] {:kind :item :end (str "/" (:name g)) :q q :key k :text ""})]
+    (cond
+      (nil? q) nil
+      (= q rate)
+      (update-in st [:qs q] assoc :items {}
+                 :options (into {} (for [v (re-seq #"\S+" (str scale))]
+                                     [v {:description (str (str/upper-case (subs v 0 1)) (subs v 1))}])))
+      (or (:capture st) (not (get-in st [:qs q :items]))) nil
+      item (if (= "tr" (:name g)) (assoc st :item item) (assoc st :capture (capture item)))
+      (and (:item st) (#{"td" "th"} (:name g))) (-> st (assoc :capture (capture (:item st))) (dissoc :item)))))
+
 (defn- end-capture
   "`st` after the end tag of capture `cap`'s element, named `nm`: an outer capture comes back, and the captured text
   becomes a heading's question :description, a label's first-label or for= text, or a control's option."
@@ -113,6 +136,8 @@
     (cond-> st
       (= :heading (:kind cap))
       (assoc-in [:qs (:q cap) :description] text)
+      (= :item (:kind cap))
+      (assoc-in [:qs (:q cap) :items (:key cap)] {:description text})
       (and (= :label (:kind cap)) (not (contains? (get-in st [:qs (:q cap)]) :first-label)))
       (assoc-in [:qs (:q cap) :first-label] {:text text :option? (boolean (or (:for cap) (:value cap)))})
       (and (= :label (:kind cap)) (:for cap) (not (:value cap)))
@@ -129,7 +154,8 @@
     (contains? #{"option" "optgroup" "hr"} (:name g))))
 
 (defn questions
-  "{ID {:description :options {value {:description :pick-if}}}} of a saved page's html: see the ns doc."
+  "{ID {:description :ranked :options {value {:description :pick-if}} :items {KEY {:description}}}} of a saved page's
+  html: see the ns doc."
   [html]
   (loop [[t & more] (re-seq #"(?s)<!--.*?-->|<script.*?</script>|<style.*?</style>|<textarea.*?</textarea>|<[a-zA-Z/!?](?:=\s*\"[^\"]*\"|=\s*'[^']*'|[^>])*>|[^<]+|<" html)
          st {:containers [] :qs {} :labels {} :capture nil}]
@@ -163,8 +189,11 @@
 
                     :else
                     (let [st (open-element st g)
-                          q  (:id (peek (:containers st)))]
+                          q  (:id (peek (:containers st)))
+                          rating (open-rating st g q)]
                       (cond
+                        rating rating
+
                         (and q (re-matches #"h[1-6]|legend" (:name g)) (nil? cap)
                              (not (contains? (get-in st [:qs q]) :description)))
                         (assoc st :capture {:kind :heading :end (str "/" (:name g)) :q q :text ""})
@@ -188,7 +217,8 @@
   (into (sorted-map)
         (for [[id q] qs]
           [id (into (sorted-map)
-                    (cond-> (select-keys q [:description :left-out])
+                    (cond-> (select-keys q [:description :left-out :ranked])
+                      (seq (:items q)) (assoc :items (into (sorted-map) (:items q)))
                       (seq (:options q)) (assoc :options (into (sorted-map)
                                                                (for [[v o] (:options q)] [v (into (sorted-map) o)])))))])))
 

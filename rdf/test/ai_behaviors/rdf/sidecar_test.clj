@@ -295,3 +295,41 @@
            (set (keys (get-in (sidecar/questions (str "<section data-question=a><h2>A</h2><label><input type=radio data-decision=a value=\" \"> Blank</label>"
                                                       "<label><input type=radio data-decision=a value=x> X</label></section>"))
                               ["a" :options])))))))
+
+(def ^:private several-html
+  "<main><section data-question=\"top\" data-max=\"2\" data-rank>
+  <h2>Rank them</h2>
+  <label><input type=\"checkbox\" data-decision=\"top\" value=\"a\"> Alpha</label>
+  <label><input type=\"checkbox\" data-decision=\"top\" value=\"b\"> Beta</label></section>
+<section data-question=\"any\" title=\"no data-rank here\"><h2>Any</h2>
+  <label><input type=\"checkbox\" data-decision=\"any\" value=\"a\"> Alpha</label>
+  <label><input type=\"checkbox\" data-decision=\"any\" value=\"none\" data-none> None</label></section>
+<section data-question=\"sev\"><h2>How much does each matter?</h2>
+  <table data-rate=\"sev\" data-scale=\"must  skip\"><thead><tr><th>Finding</th><th>Where</th></tr></thead>
+  <tbody><tr data-item=\"crash\"><td>Crash on <b>empty</b> input</td><td>draft.clj</td></tr>
+  <tr data-item=\"typo\"><th>Typo</th><td>README</td></tr></tbody></table></section>
+<section data-question=\"li\"><h2>Rate</h2><ul data-rate=\"li\" data-scale=\"yes no\"><li data-item=\"one\">First <i>one</i></li></ul></section></main>")
+
+(deftest several-answers-are-read-from-the-page
+  (let [qs (sidecar/questions several-html)]
+    (is (= [true nil] (map #(get-in qs [% :ranked]) ["top" "any"])) "data-rank in another attribute's value isn't one")
+    (is (= #{"a" "none"} (set (keys (get-in qs ["any" :options])))))
+    (is (= {:description "How much does each matter?"
+            :options {"must" {:description "Must"} "skip" {:description "Skip"}}
+            :items {"crash" {:description "Crash on empty input"} "typo" {:description "Typo"}}}
+           (get qs "sev")) "a row is named by its first cell")
+    (is (= {"one" {:description "First one"}} (get-in qs ["li" :items])))))
+
+(deftest a-backfilled-ranking-and-rating-record
+  (with-session
+    (fn [_ dir]
+      (spit (io/file dir "p@1.html") several-html)
+      (spit (io/file dir "decisions.jsonl")
+            (apply str (for [[id v] [["top" ["b" "a"]] ["sev.crash" "must"] ["status" "done"]]]
+                         (str (json/generate-string {"page" "p" "rev" 1 "id" id "value" v "at" "2026-12-26T10:00:00Z"}) "\n"))))
+      (sidecar/write! dir "p@1" "decisions" #{"defer"})
+      (is (= ["any" "li.one" "sev.typo"] (:deferred (session/write-draft! dir "p" {:by "Ann" :model "M"}))))
+      (session/record-page! dir "p")
+      (let [rs (rs/reifiers (session/store-path dir "decisions"))]
+        (is (= #{:s.p.claim/top.b :s.p.claim/top.a :s.p.claim/sev-crash.must}
+               (set (for [r rs :when (= :person (get-in r [:annotations :claim/origin]))] (:name r)))))))))

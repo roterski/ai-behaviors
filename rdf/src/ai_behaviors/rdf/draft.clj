@@ -12,7 +12,11 @@
                                  :affects {\"draft\" \"draft.clj\"} :reproduced-on [\"a-test\"]}
                            :options {\"open\" {:description \"Leave open\" :bug :open}}}
                  \"f1-fixed\" {:fixes :s.p.bug/f1                       ; a recorded bug; an option :bug :fixed closes it
-                              :options {\"fixed\" {:description \"Fixed: …\" :bug :fixed}}}}
+                              :options {\"fixed\" {:description \"Fixed: …\" :bug :fixed}}}
+                 \"order\" {:ranked true :options {…}}               ; its picks are a ranking, first place first
+                 \"sev\"   {:description \"How much does each matter?\"  ; a rating: each item its own question, sev.<item>,
+                          :options {\"must\" {} \"skip\" {}}         ; answered with a value of the scale
+                          :items {\"crash\" {:description \"Crash on empty input\"}}}}
      :proposals {\"p1\" {:store \"decisions\" :name :s.llm/x}}}   ; optional: the LLM's recorded claims and ratings
 
   Answers are html-channel's decisions, as get_decisions returns them under \"decisions\":
@@ -22,6 +26,10 @@
   [question :claim/resolves option], stated by the person; every other option a quoted one on its own
   triple, stated by the LLM that wrote it, linked to the choice by :claim/alternativeTo.
   A question answered by a note or a free value alone has no option to resolve to: it is handed to the LLM.
+  An answer that is a list (several picks) gives each pick such an asserted reifier. Of a :ranked question each pick's
+  :claim/basis says its place, as the vocabulary has no attribute for one. An option not picked is linked to the first
+  pick, as :claim/alternativeTo takes one claim, and its basis names all the picks: the link states no preference among them.
+  A rating's item is a question like any other (`with-rating-items`), named <rating>-<item>.
 
   A proposal is a reifier the LLM recorded in the session's store of its kind before writing the page,
   answered by the person: a claim's \"confirm\" or \"reject\", or a rating's value (\"essentiality/essential\").
@@ -40,7 +48,9 @@
   <s>.component/<slug>, defined by the first bug on them in the bugs store."
   (:require [clojure.string :as str]))
 
-(defn- blank? [v] (or (nil? v) (and (string? v) (str/blank? v))))
+(defn- blank?
+  "Whether answer value `v` is no answer: nil, a blank string, or a list with no pick."
+  [v] (or (nil? v) (and (string? v) (str/blank? v)) (and (sequential? v) (empty? v))))
 
 (defn- answer [answers id] (get-in answers [id "value"]))
 
@@ -134,6 +144,13 @@
   (let [id (str q "-confidence") v (answer answers id)]
     (when-not (or (listed id) (blank? v)) (allowed! id v confidences))))
 
+(defn- question-confidence
+  "The confidence of question `q` of sidecar `sc`: its own (`confidence`), else, for a rating's item, its rating's,
+  <rating>-confidence: the kit gives items no confidence control, and one next to the scale is about these answers."
+  [answers listed sc q]
+  (or (confidence answers listed q)
+      (when-let [r (get-in sc [:questions q :rating])] (confidence answers listed r))))
+
 (defn- condition
   "The page's condition annotations. Throws when `condition` isn't one of `conditions`."
   [answers]
@@ -225,24 +242,34 @@
                :still-affecting others}))))))
 
 (defn- question-claims
-  "Entities and claims for question `q`, answered `v` with `note`, from sidecar `sc`, and what its option records
-  about a bug (`bug-entries`) as :bug."
-  [{:keys [session page answers by model listed] :as ctx} sc q v note]
+  "Entities and claims for question `q`, answered with options `picks` and `note`, from sidecar `sc`, and what its
+  option records about a bug (`bug-entries`) as :bug. `several?`: the answer is a list, so the picks are in the
+  reader's order when the question is :ranked, else in the page's.
+  Pre (else throws): an option with a :bug mark is the only pick, since it says what the finding comes to."
+  [{:keys [session page answers by model listed] :as ctx} sc q picks several? note]
   (let [{:keys [question option claim]} (names session page)
-        options  (get-in sc [:questions q :options])
+        {:keys [options ranked]} (get-in sc [:questions q])
+        _        (when-let [marked (and (next picks) (seq (filter #(bug-mark sc q %) picks)))]
+                   (throw (ex-info (str "Question " q " is answered " (str/join ", " picks) ", but " (str/join ", " marked)
+                                        " says what the bug comes to: answer it alone, or without it")
+                                   {:question q :picks (vec picks)})))
+        v        (first picks)
+        ranked?  (and several? ranked)
         kind     (kind-of sc q v)
         {rev "rev" at "at"} (get answers q)
         at       (inst at)
         evidence [(str "html-channel " session "/" page "@" rev)]
-        chosen   (claim q v)
+        conf     (question-confidence answers listed sc q)
         basis    (fn [o fallback] (if-let [p (:pick-if (get options o))] [p] [fallback]))]
     {:kind     kind
      :bug      (bug-entries ctx sc q v note
                             (merge {:claim/by by :claim/origin :person :claim/at at :claim/evidence evidence}
-                                   (when-let [c (confidence answers listed q)] {:rating/confidence c})
+                                   (when conf {:rating/confidence conf})
                                    (condition answers)))
      :entities (question-entities ctx sc q)
-     :claims   (into [(merge {:name          chosen
+     :claims   (into (vec
+                      (for [[i v] (map-indexed vector picks)]
+                       (merge {:name          (claim q v)
                               :rdf/subject   [:name (question q)]
                               :rdf/predicate :claim/resolves
                               :rdf/object    [:name (option q v)]
@@ -250,11 +277,12 @@
                               :claim/by      by
                               :claim/origin  :person
                               :claim/at      at
-                              :claim/basis   (if (blank? note) (basis v (str "Chosen on page " page ", revision " rev ".")) [note])
+                              :claim/basis   (cond-> (if (blank? note) (basis v (str "Chosen on page " page ", revision " rev ".")) [note])
+                                               ranked? (conj (str "Ranked " (inc i) " of " (count picks) " on page " page ", revision " rev ".")))
                               :claim/evidence evidence}
-                             (when-let [c (confidence answers listed q)] {:rating/confidence c})
-                             (condition answers))]
-                     (for [o (sort (keys options)) :when (not= o v)]
+                             (when conf {:rating/confidence conf})
+                             (condition answers))))
+                     (for [o (sort (keys options)) :when (not-any? #{o} picks)]
                        {:name           (claim q o)
                         :rdf/subject    [:name (question q)]
                         :rdf/predicate  :claim/resolves
@@ -262,9 +290,10 @@
                         :claim/by       model
                         :claim/origin   :llm
                         :claim/at       at
-                        :claim/basis    (basis o (str "Offered as an option on page " page "."))
+                        :claim/basis    (cond-> (basis o (str "Offered as an option on page " page "."))
+                                          several? (conj (str (if ranked? "Not ranked; ranked: " "Not picked; picked: ") (str/join ", " picks) ".")))
                         :claim/evidence evidence
-                        :claim/alternativeTo [:name chosen]}))}))
+                        :claim/alternativeTo [:name (claim q v)]}))}))
 
 (defn- in-force?
   "Whether the person's act `r` (as rdf-star/reifiers gives it) stands: it asserts its triple itself
@@ -386,15 +415,39 @@
   "Answer IDs that aren't questions: html-channel's reserved IDs and #html's page controls (its question rule)."
   #{"status" "notes" "sources" "hunks" "moot" "asks" "deeper" "condition" "condition-text"})
 
+(defn- with-rating-items
+  "Sidecar `sc` with each rating (a question with :items) replaced by its items, each a question of its own as
+  html-channel saves them, ID.KEY: the rating's description then the item's, the scale's values as its options,
+  the rating's kind and :left-out, and the rating's ID as :rating.
+  Throws when :items isn't a non-empty map of item to {:description …}, when the rating has no :options (its scale),
+  a :bug, :fixes or :ranked, which are about one finding or a list, or when an item's ID is also a question's."
+  [sc]
+  (let [qs     (:questions sc)
+        items  (fn [[id {:keys [items options] :as q}]]
+                 (let [refuse (fn [what] (throw (ex-info (str "Rating " id " " what) {:question id})))]
+                   (when-not (and (map? items) (seq items) (every? string? (keys items)) (every? map? (vals items)))
+                     (refuse (str "has :items " (pr-str items) ": give a map of each item to what it is, {\"<item>\" {:description \"…\"}}")))
+                   (when (empty? options) (refuse "has no :options: give the values of its scale"))
+                   (when-let [ks (seq (filter #(contains? q %) [:bug :fixes :ranked]))]
+                     (refuse (str "has " (str/join ", " ks) ", which a rating can't take: ask that as a question of its own")))
+                   (for [[k {d :description}] items :let [item (str id "." k)]]
+                     (do (when (contains? qs item) (refuse (str "has item " k ", and " item " is also a question")))
+                         [item (assoc (select-keys q [:kind :left-out :options])
+                                      :rating id
+                                      :description (str/join " " (remove blank? [(:description q) (or d k)])))]))))]
+    (cond-> sc
+      qs (assoc :questions (into {} (mapcat #(if (contains? (val %) :items) (items %) [%])) qs)))))
+
 (defn- question-id?
   "Whether answer ID `id` can be a question: a `listed` one, or one that isn't reserved, a note or confidence
-  of a question, or a diff hunk's answer (ID.KEY). A listed question wins over the suffixes: `release-note`."
-  [listed id]
+  of a question, or a diff hunk's answer (ID.KEY, with ID in `hunks`, html-channel's record of the page's hunks).
+  Any other ID.KEY is a rating's item. A listed question wins over the suffixes: `release-note`."
+  [listed hunks id]
   (or (contains? listed id)
       (not (or (not-questions id)
                (str/ends-with? id "-note")
                (str/ends-with? id "-confidence")
-               (str/includes? id ".")))))
+               (contains? hunks (first (str/split id #"\." 2)))))))
 
 (defn- name-collisions
   "Question IDs, and option values of one question, that `slug` maps to one name: [{:question q :ids [...]}]."
@@ -507,20 +560,23 @@
   of one question, share a name (else throws: the page's IDs need renaming).
   Throws, too, when two proposals' answers would leave two of the person's acts standing on one matter,
   or when its answers both close a bug and add to it (`refuse-closing-and-adding!`).
-  Post: one asserted person claim per question answered with an option, in the store of the question's kind,
+  Post: one asserted person claim per option a question is answered with, in the store of the question's kind,
   or in bugs for an option marked :bug :open or :fixed; nothing for a bug the person already closed (in :already),
   nor for deferred (an answer with a value its sidecar's :left-out lists, a backfilled Defer, among them), moot or
-  ruled-out questions;
+  ruled-out questions (one ruled-out pick among several holds the whole answer back, its entry listing them as :picks);
+  a list's values that aren't options of its question are in :for-llm, its other picks drafted;
   every answered question ID the latest sidecar doesn't list is in :unlisted, unrecorded."
   [{:keys [answers sidecars by] :as ctx}]
   (when-not (named? by)
     (throw (ex-info (str "The draft names no person (:by " (pr-str by) "): answers are stated by someone") {:by by})))
-  (let [latest-rev (apply max (keys sidecars))
+  (let [sidecars (update-vals sidecars with-rating-items)
+        latest-rev (apply max (keys sidecars))
         revs    (into #{latest-rev} (keep #(get % "rev")) (vals answers))
         _       (refuse-name-collisions! sidecars revs)
         _       (refuse-bad-bugs! sidecars revs)
         latest  (get sidecars latest-rev)
         moot    (or (answer answers "moot") {})
+        hunks   (or (answer answers "hunks") {})
         questions (set (keys (:questions latest)))
         proposals (set (keys (:proposals latest)))
         listed  (into questions proposals)
@@ -528,7 +584,7 @@
         given   (fn [id] (not (blank? (answer answers id))))
         asked   (->> (keys answers)
                      (map #(if (listed %) % (str/replace % #"-note$" "")))
-                     (filter #(question-id? listed %))
+                     (filter #(question-id? listed hunks %))
                      distinct)
         unlisted (->> asked
                       (remove listed)
@@ -542,11 +598,20 @@
        (let [v    (answer answers q)
              note (answer answers (str q "-note"))
              rev  (or (get-in answers [q "rev"]) (get-in answers [(str q "-note") "rev"]))
-             sc   (when rev (get sidecars rev))]
+             sc   (when rev (get sidecars rev))
+             several? (sequential? v)
+             v    (if several? (vec (distinct v)) v)
+             vs   (if several? v [v])
+             ruled (filter #(and (string? %) (contains? moot (str q "=" %))) vs)
+             option? #(and (string? %) (contains? (get-in sc [:questions q :options]) %))
+             picks (filterv option? vs)
+             others (vec (remove option? vs))]
          (cond
-           (contains? moot q)                       (update acc :moot conj q)
+           (or (contains? moot q) (contains? moot (get-in latest [:questions q :rating])))
+           (update acc :moot conj q)
            (and (blank? v) (blank? note))           (update acc :deferred conj q)
-           (and (string? v) (contains? moot (str q "=" v))) (update acc :ruled-out conj {:question q :value v})
+           (seq ruled)
+           (update acc :ruled-out into (for [r ruled] (cond-> {:question q :value r} several? (assoc :picks vs))))
            (nil? sc)
            (throw (ex-info (str "No sidecar for revision " rev ", where " q " was answered") {:question q :rev rev}))
            (proposals q)
@@ -564,13 +629,15 @@
                          (update :already into already))))
            (not (contains? (:questions sc) q))
            (throw (ex-info (str "The sidecar of revision " rev " lacks question " q) {:question q :rev rev}))
-           (and (string? v) (some #{v} (get-in sc [:questions q :left-out])))
+           (and (not (blank? v)) (every? (set (get-in sc [:questions q :left-out])) vs))
            (cond-> (update acc :deferred conj q)
              (not (blank? note)) (update :for-llm conj {:question q :rev rev :deferred v :note note}))
-           (and (string? v) (contains? (get-in sc [:questions q :options]) v))
-           (let [{:keys [kind entities claims bug]} (question-claims ctx sc q v note)
+           (seq picks)
+           (let [{:keys [kind entities claims bug]} (question-claims ctx sc q picks several? note)
                  b       (get-in sc [:questions q])
+                 v       (first picks)
                  acc     (cond-> (update acc :still-affecting into (:still-affecting bug))
+                           (seq others) (update :for-llm conj {:question q :rev rev :value others})
                            (bug-mark sc q v)
                            (update :bug-acts conj [q (or (:fixes b) (get-in b [:bug :recorded]) ((:bug (names (:session ctx) (:page ctx))) q))
                                                   (bug-mark sc q v)]))]

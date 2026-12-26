@@ -128,7 +128,7 @@
                        {"q" (a "x" 1) "status" (a "done" 1) "notes" (a "n" 1)
                         "condition" (a "tired" 1) "condition-text" (a "t" 1) "q-confidence" (a "high" 1)
                         "diff.3fa9" (a "accept" 1) "diff.3fa9-note" (a "ok" 1) "gone" (a nil 1)
-                        "moot" (a {} 1) "sources" (a {} 1) "hunks" (a {} 1) "asks" (a [] 1)})]
+                        "moot" (a {} 1) "sources" (a {} 1) "hunks" (a {"diff" {"3fa9" {"file" "x.clj"}}} 1) "asks" (a [] 1)})]
       (is (= [] (:unlisted d))))))
 
 (deftest confidence-is-each-questions-own
@@ -619,3 +619,85 @@
   (is (thrown-with-msg? Exception #"Question f.*:affects"
                         (draft-1 {:rev 1 :kind "decisions" :questions {"f" (finding-on {:recorded :s.p.bug/f :affects {}})}}
                                  {"f" (a "open" 1)} {:known known-f}))))
+
+;; ---------------------------------------------------------------- several picks, rankings, ratings
+
+(def ^:private several
+  {1 {:rev 1 :kind "decisions"
+      :questions {"q" {:description "Which?" :options {"x" {:description "1A"} "y" {:pick-if "speed matters"} "z" {}}}}}})
+
+(defn- decisions-of [d] (into {} (map (juxt :name identity)) (get-in d [:claims "decisions"])))
+
+(deftest each-of-several-picks-is-the-persons-claim
+  (let [d  (run-draft several {"q" (a ["x" "y"] 1) "q-confidence" (a "high" 1)})
+        cs (decisions-of d)]
+    (is (= {:s.p.claim/q.x ["Ann" :person true :high] :s.p.claim/q.y ["Ann" :person true :high] :s.p.claim/q.z ["M" :llm nil nil]}
+           (update-vals cs (juxt :claim/by :claim/origin :rdf/asserted :rating/confidence))))
+    (is (= [["Chosen on page p, revision 1."] ["speed matters"]]
+           (map (comp :claim/basis cs) [:s.p.claim/q.x :s.p.claim/q.y])) "unranked: no place, so no preference")
+    (is (= [[:name :s.p.claim/q.x] ["Offered as an option on page p." "Not picked; picked: x, y."]]
+           ((juxt :claim/alternativeTo :claim/basis) (cs :s.p.claim/q.z))))
+    (is (= [[] []] ((juxt :for-llm :deferred) d)) "none left for the LLM to state as its own"))
+  (testing "the note is the basis of every pick"
+    (is (= [["Both."] ["Both."]]
+           (keep #(when (:rdf/asserted %) (:claim/basis %))
+                 (vals (decisions-of (run-draft several {"q" (a ["x" "y"] 1) "q-note" (a "Both." 1)}))))))))
+
+(deftest a-ranking-keeps-each-picks-place
+  (let [cs (decisions-of (run-draft (assoc-in several [1 :questions "q" :ranked] true) {"q" (a ["z" "x"] 1)}))]
+    (is (= ["Ranked 1 of 2 on page p, revision 1." "Ranked 2 of 2 on page p, revision 1." "Not ranked; ranked: z, x."]
+           (map (comp peek :claim/basis cs) [:s.p.claim/q.z :s.p.claim/q.x :s.p.claim/q.y])))))
+
+(deftest a-lists-edges
+  (testing "no pick: deferred"
+    (let [d (run-draft several {"q" (a [] 1)})]
+      (is (= [["q"] [] {}] ((juxt :deferred :for-llm :claims) d)))))
+  (testing "one ruled-out pick holds the whole answer back, naming all of it"
+    (let [d (run-draft several {"q" (a ["x" "y"] 1) "moot" (a {"q=y" "r"} 1)})]
+      (is (= [[{:question "q" :value "y" :picks ["x" "y"]}] {}] ((juxt :ruled-out :claims) d)))))
+  (testing "a pick the sidecar has no option for goes to the LLM; the others are recorded"
+    (let [d (run-draft several {"q" (a ["x" "new"] 1)})]
+      (is (= [{:question "q" :rev 1 :value ["new"]}] (:for-llm d)))
+      (is (:rdf/asserted ((decisions-of d) :s.p.claim/q.x)))))
+  (testing "only a left-out pick: deferred"
+    (is (= ["q"] (:deferred (run-draft (assoc-in several [1 :questions "q" :left-out] ["defer"]) {"q" (a ["defer"] 1)})))))
+  (testing "an option that settles a bug is answered alone"
+    (let [sc {1 {:rev 1 :kind "decisions"
+                 :questions {"f" {:bug {:description "B" :affects {"c" "C"}} :options {"fix" {} "open" {:bug :open}}}}}}]
+      (is (thrown-with-msg? Exception #"answered fix, open, but open says" (run-draft sc {"f" (a ["fix" "open"] 1)})))
+      (is (seq (get-in (run-draft sc {"f" (a ["open"] 1)}) [:claims "bugs"]))))))
+
+(def ^:private rating
+  {1 {:rev 1 :kind "decisions"
+      :questions {"sev" {:description "How much does each matter?" :kind "requirements"
+                         :options {"must" {:description "Must"} "skip" {:description "Skip"}}
+                         :items {"crash" {:description "Crash on empty input"} "typo" {:description "Typo"} "slow" {}}}}}})
+
+(deftest a-ratings-items-are-questions-of-their-own
+  (let [d  (run-draft rating {"sev.crash" (a "must" 1) "sev.typo" (a "skip" 1) "sev.typo-note" (a "Nobody reads it." 1)
+                              "sev-confidence" (a "medium" 1) "sev.typo-confidence" (a "high" 1)})
+        cs (into {} (map (juxt :name identity)) (get-in d [:claims "requirements"]))]
+    (is (= [["Ann" true :medium] ["Ann" true :high] ["M" nil nil]]
+           (map (comp (juxt :claim/by :rdf/asserted :rating/confidence) cs)
+                [:s.p.claim/sev-crash.must :s.p.claim/sev-typo.skip :s.p.claim/sev-crash.skip]))
+        "the rating's confidence, unless the item has its own")
+    (is (= ["Nobody reads it."] (:claim/basis (cs :s.p.claim/sev-typo.skip))))
+    (is (some #{{:name :s.p/sev-crash :description "How much does each matter? Crash on empty input"}}
+              (get-in d [:entities "requirements"])))
+    (is (= [["sev.slow"] []] ((juxt :deferred :unlisted) d)) "an item left alone is deferred by itself"))
+  (testing "the rating's moot key makes every item moot; an item's own, only it"
+    (is (= ["sev.crash" "sev.slow" "sev.typo"]
+           (sort (:moot (run-draft rating {"sev.crash" (a "must" 1) "moot" (a {"sev" "r"} 1)})))))
+    (is (= ["sev.crash"] (:moot (run-draft rating {"sev.crash" (a "must" 1) "moot" (a {"sev.crash" "r"} 1)})))))
+  (testing "an item the sidecar lacks is named, not dropped, also beside a diff's hunks"
+    (is (= [{:question "sev.extra" :value "must"}]
+           (:unlisted (run-draft rating {"sev.extra" (a "must" 1) "d.3f" (a "accept" 1) "hunks" (a {"d" {"3f" {}}} 1)}))))
+    (is (= [{:question "sev.crash" :value "must"}]
+           (:unlisted (run-draft (update-in rating [1 :questions "sev"] dissoc :items) {"sev.crash" (a "must" 1)}))))))
+
+(deftest a-rating-that-cant-be-read-is-refused-naming-it
+  (doseq [[why change] {#"Rating sev has :items \{\}"   #(assoc-in % ["sev" :items] {})
+                        #"Rating sev has no :options"   #(update % "sev" dissoc :options)
+                        #"Rating sev has :ranked"       #(assoc-in % ["sev" :ranked] true)
+                        #"sev.crash is also a question" #(assoc % "sev.crash" {:options {"x" {}}})}]
+    (is (thrown-with-msg? Exception why (run-draft (update-in rating [1 :questions] change) {})))))
