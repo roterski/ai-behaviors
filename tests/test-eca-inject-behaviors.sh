@@ -349,7 +349,7 @@ run_test "eca_statecharts_with_explorable"
 OUT=$(invoke "#explorable #statecharts" | context_of)
 assert_contains "$OUT" "# #statecharts — Statecharts" && \
   assert_contains "$OUT" "# #explorable — Explorable" && \
-  assert_contains "$OUT" "the charts are the concept sections' instruments" && pass
+  assert_contains "$OUT" "a chart is the interactive wherever a part is about state" && pass
 
 run_test "eca_decision_ready_injects_rules"
 OUT=$(invoke "#decision-ready" | context_of)
@@ -455,23 +455,28 @@ assert_contains "$OUT" "# #atlas — Atlas" && \
   assert_contains "$OUT" "With #atlas: the page is concept-atlas's viewer, never yours to write or rewrite" && \
   assert_contains "$OUT" "wait with \`concept-atlas wait <slug>\` in place of \`html-channel wait\`" && pass
 
-run_test "eca_explorable_injects_arc_contract_and_channels"
+run_test "eca_explorable_injects_goal_first_contract_and_channels"
 OUT=$(invoke "#=research #explorable #html" | context_of)
 assert_contains "$OUT" "# #explorable — Explorable" && \
-  assert_contains "$OUT" "phenomenon → smallest faithful toy → naive model → its failure → fix → combine → payoff → limits" && \
-  assert_contains "$OUT" "{need, representation, instrument, notice, simplification}" && \
-  assert_contains "$OUT" "TermBeforeNeed" && \
-  assert_contains "$OUT" "AbstractionBeforeInstance" && \
+  assert_contains "$OUT" "what the reader should be able to do afterwards → what they do to get there" && \
+  assert_contains "$OUT" "Say in one line who leads, author or reader, and why." && \
+  assert_contains "$OUT" "The topic sets the shape: no fixed sections, count or instruments" && \
   assert_contains "$OUT" "DecorativeInteractive" && \
   assert_contains "$OUT" "UnstatedSimplification" && \
   assert_contains "$OUT" "UngroundedClaim" && \
   assert_contains "$OUT" "UndeclaredLimit" && \
   assert_contains "$OUT" "or is listed there as illustrative" && \
-  assert_contains "$OUT" "6–12 concept sections" && \
-  assert_contains "$OUT" "read EXPLORABLE.md and example-explorable.html" && \
+  assert_contains "$OUT" "only the patterns the goals call for" && \
   assert_contains "$OUT" "then a decision page with each question beside its section" && \
-  assert_contains "$OUT" "each instrument becomes a mermaid diagram" && \
+  assert_contains "$OUT" "where an interactive would serve, use a diagram, a worked example" && \
+  assert_not_contains "$OUT" "6–12 concept sections" && \
   assert_contains "$OUT" "# #html — HTML" && pass
+
+run_test "eca_explorable_atlas_and_statecharts_agree"
+OUT=$(invoke "#explorable #atlas #statecharts #html" | context_of)
+assert_contains "$OUT" "with #atlas, no page: each interactive is a map node's \`interactive\` view" && \
+  assert_contains "$OUT" "With #explorable: a node whose goal needs doing gets an \`interactive\` view" && \
+  assert_contains "$OUT" "a chart is the interactive wherever a part is about state" && pass
 
 run_test "eca_explorable_under_frame_explains_from_conversation"
 OUT=$(invoke "#=frame #explorable" | context_of)

@@ -23,7 +23,7 @@ With `#html`, the reader can also drive it: send events, change the values guard
 | With | The chart is |
 |---|---|
 | `#html` | an interactive `data-statechart` figure on an html-channel page: event buttons, a context panel, an event log you can step back through, and links to the code. How it's built lives in html-channel's [STATECHART.md](https://github.com/roterski/html-channel/blob/main/STATECHART.md), not here |
-| `#explorable` | the instrument of each concept section that is about state |
+| `#explorable` | the interactive wherever a part is about state |
 | neither | a static Mermaid `stateDiagram-v2` in markdown, with `path:line` references |
 
 ## Requires
@@ -35,7 +35,7 @@ Update with `bbin install io.github.roterski/html-channel`.
 
 - `#html`: the interactive chart
 - `#=tour`: a codebase subsystem explained as the machine it implements
-- `#explorable`: a long explainer whose stateful concepts get charts as instruments
+- `#explorable`: a long explainer whose stateful parts get charts you drive
 - `#=research`: how a protocol or library behaves, as a chart
 
 ## Known limitations
