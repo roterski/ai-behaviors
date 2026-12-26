@@ -27,6 +27,7 @@
   answered by the person: a claim's \"confirm\" or \"reject\", or a rating's value (\"essentiality/essential\").
   The proposed value, or \"confirm\", is the person's confirmation on its triple (R-confirm); a rating's other value
   their own rating; \"reject\" their quoted reifier with :claim/rejected true.
+  A rating answer carries its confidence; an impact rating's note is also its :rating/reason (rating.edn requires one).
 
   A bug (any known fault, simple-made-automated's CONVENTION) is recorded from a finding's option: :bug :open records
   the question in bugs with the bug entity and the person's [bug :bug/affects component] reifier per component;
@@ -325,7 +326,8 @@
 (defn- proposal-entries
   "Entities and claims for proposal `id`, answered `v` with `note`, from sidecar `sc`: see the namespace doc.
   Pre (else throws): the proposal is in `proposed` (its store's reifiers by name) and the LLM's;
-  `v` is one it can take; a rating's answer has a confidence, which its usage requires.
+  `v` is one it can take; a rating's answer has a confidence, and an impact rating's a note, its reason:
+  rating.edn requires both.
   Post: {:kind :entities :claims :updates :already :matter :act}, the act re-rated against the person's earlier ones
   (`restatement`); :matter is what it answers (`same-matter?`), :act the name of the act that stands after it."
   [{:keys [session page answers by listed proposed known] :as ctx} sc id v note]
@@ -347,6 +349,11 @@
         basis  (fn [fallback] [(if (blank? note) fallback note)])
         need-confidence! #(when-not conf
                             (throw (ex-info (str "Proposal " id " rates, and its answer has no confidence: set " id "-confidence") {:proposal id})))
+        reason (fn [] (when (= :rating/impact p)
+                        (when (blank? note)
+                          (throw (ex-info (str "Proposal " id " rates impact, and its answer has no reason: write it in " id "-note")
+                                          {:proposal id})))
+                        {:rating/reason note}))
         value  (when (and (rating? p) (string? v)) (keyword v))
         act    (fn [entities e] (merge {:kind store :entities entities
                                         :matter (if (rating? p) [store s p] [store s p o]) :act (:name e)}
@@ -354,7 +361,7 @@
     (cond
       (if (rating? p) (= value o) (= v "confirm"))
       (do (when (rating? p) (need-confidence!))
-          (act [] (merge (confirmation r {:by by}) base {:claim/basis (basis (str "Confirmed on " page-of "."))})))
+          (act [] (merge (confirmation r {:by by}) base {:claim/basis (basis (str "Confirmed on " page-of "."))} (reason))))
 
       (and (not (rating? p)) (= v "reject"))
       (act [] (merge {:name (by-whom n ".rejected-by-" by)
@@ -368,7 +375,7 @@
                (merge {:name (by-whom n ".rated-by-" by)
                        :rdf/subject (ref-or-literal s) :rdf/predicate p :rdf/object [:name value]
                        :rdf/asserted true :claim/basis (basis (str "Rated on " page-of "."))}
-                      base)))
+                      base (reason))))
 
       :else
       (throw (ex-info (str "Proposal " id " was answered " (pr-str v) ", which it can't take: "

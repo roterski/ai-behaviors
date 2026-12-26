@@ -232,6 +232,30 @@
     (is (= :low (:rating/confidence (first (get-in (propose {"r" (a "essentiality/essential" 1) "r-confidence" (a "low" 1)})
                                                    [:claims "decisions"])))))))
 
+(deftest an-impact-rating-takes-its-reason-from-its-note
+  (let [impact  {:name :s.llm.rating/q.i :triple [:s.llm.claim/q.x :rating/impact :impact/impactful]
+                 :annotations {:claim/origin :llm :claim/by "M" :rating/confidence :medium :rating/reason "Many callers."}}
+        sc      (assoc-in proposing [:proposals "i"] {:store "decisions" :name :s.llm.rating/q.i})
+        rate    (fn [answers] (propose answers :sidecars {1 sc} :proposed (assoc proposed :s.llm.rating/q.i impact)
+                                       :known {"decisions" #{:impact/impactful}}))]
+    (testing "confirming the proposed value: the note is the person's reason and basis, not the LLM's reason"
+      (let [r (:s.llm.rating/q.i.confirmed-by-Ann
+               (claims-of (rate {"i" (a "impact/impactful" 1) "i-confidence" (a "high" 1) "i-note" (a "The engine reads it." 1)})))]
+        (is (= ["The engine reads it." ["The engine reads it."]] ((juxt :rating/reason :claim/basis) r)))))
+    (testing "rating the other value: the same"
+      (let [r (:s.llm.rating/q.i.rated-by-Ann
+               (claims-of (rate {"i" (a "impact/meaningless" 1) "i-confidence" (a "low" 1) "i-note" (a "Nothing uses it yet." 1)})))]
+        (is (= "Nothing uses it yet." (:rating/reason r)))))
+    (testing "a blank note is refused, naming the question's note"
+      (is (thrown-with-msg? Exception #"no reason: write it in i-note"
+                            (rate {"i" (a "impact/impactful" 1) "i-confidence" (a "high" 1)})))
+      (is (thrown-with-msg? Exception #"no reason"
+                            (rate {"i" (a "impact/impactful" 1) "i-confidence" (a "high" 1) "i-note" (a "  " 1)}))))
+    (testing "another axis needs no reason, and gets none"
+      (is (not (contains? (:s.llm.rating/q.x.confirmed-by-Ann
+                           (claims-of (propose {"r" (a "essentiality/essential" 1) "r-confidence" (a "high" 1)})))
+                          :rating/reason))))))
+
 (deftest the-other-value-is-the-persons-own-rating
   (let [d (propose {"r" (a "essentiality/accidental" 1) "r-note" (a "It can go." 1) "r-confidence" (a "medium" 1)})
         r (:s.llm.rating/q.x.rated-by-Ann (claims-of d))]
