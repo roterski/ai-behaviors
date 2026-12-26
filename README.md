@@ -159,7 +159,7 @@ Each is orthogonal to qualities and to each other. Some pair naturally with spec
 | `#explain-first`    | Teach by explaining   | Explanation → code → comprehension check cycle             |
 | `#zoom`             | Explanation order     | Coarse to fine, one level per step; deeper content parked under "Deeper" |
 | `#delta`            | Change explanation    | Motivation, before/after, intent groups, reading order — not file order |
-| `#explorable`       | Deep explainer        | Phenomenon → toy → naive model breaks → fix → payoff → limits; an instrument per concept (an interactive page with `#html`) |
+| `#explorable`       | Deep explainer        | What the reader should be able to do → what they do → the form that allows it; sourced, limits stated (interactive with `#html`; inside a map with `#atlas #html`) |
 | `#statecharts`      | State as a chart      | Modes and the events between them as a statechart, grounded in code; driven on a page with `#html` |
 | `#atlas`            | Explanation as a map  | A tree of small nodes, each with a gist and several representations; walked and grown in a browser with `#html` |
 | `#decision-ready`   | Decision context      | Every choice with context, alternatives and links; each option with a label, pick-if, cost if wrong, confidence, source and its own diff |
