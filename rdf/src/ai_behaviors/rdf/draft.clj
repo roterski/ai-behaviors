@@ -413,7 +413,7 @@
 
 (def ^:private not-questions
   "Answer IDs that aren't questions: html-channel's reserved IDs and #html's page controls (its question rule)."
-  #{"status" "notes" "sources" "hunks" "moot" "asks" "deeper" "condition" "condition-text"})
+  #{"status" "notes" "sources" "hunks" "moot" "ask" "asks" "deeper" "condition" "condition-text"})
 
 (defn- with-rating-items
   "Sidecar `sc` with each rating (a question with :items) replaced by its items, each a question of its own as

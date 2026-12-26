@@ -701,3 +701,6 @@
                         #"Rating sev has :ranked"       #(assoc-in % ["sev" :ranked] true)
                         #"sev.crash is also a question" #(assoc % "sev.crash" {:options {"x" {}}})}]
     (is (thrown-with-msg? Exception why (run-draft (update-in rating [1 :questions] change) {})))))
+
+(deftest asking-on-the-page-isnt-an-answer
+  (is (= [] (:unlisted (run-draft several {"q" (a ["x"] 1) "ask" (a {"ask" "ask-1" "anchor" "q" "kind" "more"} 1) "asks" (a [] 1)})))))
