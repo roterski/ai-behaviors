@@ -1,0 +1,6 @@
+{:paths ["src"]
+ :deps  {rdf-star/rdf-star-store {:git/url "https://github.com/roterski/rdf-star-store.git"
+                                  :git/sha "3b1ec338bd4c3e0726e6bb07fc6c3fb202ba38f3"}
+         ;; the default vocabulary (usages/) and the convention's checks (checks/) at this commit (rdf-tag-reconciled)
+         simple-made-automated/simple-made-automated {:git/url "https://github.com/roterski/simple-made-automated.git"
+                                                      :git/sha "00051bd1571258f21180c0773791d32c696f1129"}}}

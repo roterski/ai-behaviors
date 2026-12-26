@@ -62,6 +62,19 @@ else
   echo "    bbin install io.github.roterski/concept-atlas"
 fi
 
+# --- ai-behaviors-rdf (used by #rdf, #=curate and #=backfill) ---
+if command -v bbin >/dev/null 2>&1; then
+  if out=$(bbin install "$REPO_DIR/rdf" --as ai-behaviors-rdf 2>&1); then
+    echo "  installed: ai-behaviors-rdf (for #rdf)"
+  else
+    echo "  warning: ai-behaviors-rdf install failed; #rdf records nothing until it succeeds:"
+    echo "$out" | tail -3 | sed 's/^/    /'
+  fi
+else
+  echo "  skipped: ai-behaviors-rdf (for #rdf) needs bbin. Install bbin, then run:"
+  echo "    bbin install $REPO_DIR/rdf --as ai-behaviors-rdf"
+fi
+
 echo ""
 echo "Done. Use #hashtags in Claude Code prompts:"
 echo "  Fix the auth bug #=code #challenge"

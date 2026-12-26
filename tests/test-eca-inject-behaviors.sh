@@ -210,8 +210,9 @@ assert_not_contains "$OUT" "<behavior-catalog>" && \
 
 run_test "eca_catalog_groups_modes_composites_modifiers"
 OUT=$(invoke "#Route" | context_of)
-assert_contains "$OUT" $'## Modes\n#=code — Write production code. Ship working software.' && \
-  assert_contains "$OUT" $'## Composites\n#Code → #=code' && \
+assert_contains "$OUT" $'## Modes\n#=backfill — Record a session\'s history' && \
+  assert_contains "$OUT" "#=code — Write production code. Ship working software." && \
+  assert_contains "$OUT" $'## Composites\n#Backfill → #=backfill' && \
   assert_contains "$OUT" "#Route → #=route #coherence #legible #concise" && \
   assert_contains "$OUT" "#challenge — Find the flaws. Nothing gets a free pass." && pass
 
@@ -368,7 +369,7 @@ run_test "eca_decision_ready_with_html"
 OUT=$(invoke "#Design #html #decision-ready" | context_of)
 assert_contains "$OUT" "# #decision-ready — Decision-ready" && \
   assert_contains "$OUT" "# #html — HTML" && \
-  assert_contains "$OUT" "sources, hunks and moot." && \
+  assert_contains "$OUT" "sources, hunks, moot, asks, condition, condition-text and *-confidence." && \
   assert_contains "$OUT" "moot (the page's links that held, recorded on Done): a key ID → another answer made that question moot" && \
   assert_contains "$OUT" "With #decision-ready: links between questions are CONVENTION's Moot section, never page script" && \
   assert_contains "$OUT" "With #html: a link that makes a question or option moot is its entry in the page's link list" && \
