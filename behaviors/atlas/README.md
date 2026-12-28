@@ -37,7 +37,7 @@ A map lives in the project (`ai/html-channel/atlas-<slug>/`) and can be reopened
 
 ## Requires
 
-`#html` needs the `concept-atlas` command and html-channel 1.2.0 or newer.
+`#html` needs the `concept-atlas` command and html-channel 1.3.0 or newer.
 `./install` and `./eca-install` install both with `bbin` when it's on your PATH. Otherwise:
 
 ```sh
