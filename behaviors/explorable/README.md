@@ -50,7 +50,7 @@ They can't judge whether the explanation is good; the checklist in EXPLORABLE.md
 
 ## Requires
 
-`#html` needs html-channel 1.2.0 or newer (`html-channel version`).
+`#html` needs html-channel 1.3.0 or newer (`html-channel version`).
 Older versions lack the patterns, and still demand an instrument in each of 6–12 sections. Update with `bbin install io.github.roterski/html-channel`.
 
 ## Pairs well with
