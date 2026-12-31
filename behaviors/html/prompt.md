@@ -20,3 +20,4 @@ With #zoom: a step is a page revision; its Deeper targets are <button data-deepe
 With #atlas: the page is concept-atlas's viewer, never yours to write or rewrite; follow `concept-atlas guide`, wait with `concept-atlas wait <slug>` in place of `html-channel wait`, and answer a request with a patch, not a page revision.
 With #offline: #offline's export replaces the wait and the URL; follow #offline.
 With #decision-ready: links between questions are CONVENTION's Moot section, never page script: one hc-moot link list, keyed to the questions' data-question containers, and each link's sentence as its reason. A diff with hunk choices is one question: one block above it carries context, lean and links; a risky hunk gets an "if wrong" line next to the diff, naming it by file and lines.
+With #interview: questions that depend on each other go on a questions page, sent as data, never written as a page; follow #interview.

@@ -29,6 +29,7 @@
    "#statecharts" "#=tour #statecharts #html" "#EXPLAIN #statecharts"
    "#decision-ready" "#Design #html #decision-ready" "#=research #decision-ready" "#EXPLAIN #decision-ready"
    "#=review #decision-ready" "#=test #html #decision-ready"
+   "#interview" "#Spec #html #interview" "#EXPLAIN #interview"
    "#offline" "#Design #html #offline" "#EXPLAIN #offline"
    "#Test #relevant" "#=review #triage #relevant" "#EXPLAIN #relevant"])
 
